@@ -1377,7 +1377,13 @@ fn a_mapper_defect_interrupts_the_workers_that_started() {
                 std::thread::sleep(Duration::from_millis(1));
             }
             body_started.complete(());
-            body_finished.wait();
+            // The cleanup must run to completion under the interrupt: an
+            // unmasked Deferred::wait aborts on the sticky flag and the body
+            // panics, so the batch's join has nothing to wait out and the
+            // early assert below races the supervisor. Masking makes the wait
+            // actually block until the release, which is what "waited out"
+            // means here.
+            ctx.masked(|| body_finished.wait());
             Exit::Failure(Cause::interrupt(None))
         }),
         Box::new(|_ctx: &Ctx| panic!("mapper defect")),
@@ -1485,7 +1491,13 @@ fn a_refill_defect_interrupts_the_workers_that_started() {
                 std::thread::sleep(Duration::from_millis(1));
             }
             body_started.complete(());
-            body_finished.wait();
+            // The cleanup must run to completion under the interrupt: an
+            // unmasked Deferred::wait aborts on the sticky flag and the body
+            // panics, so the batch's join has nothing to wait out and the
+            // early assert below races the supervisor. Masking makes the wait
+            // actually block until the release, which is what "waited out"
+            // means here.
+            ctx.masked(|| body_finished.wait());
             Exit::Failure(Cause::interrupt(None))
         }),
         Box::new(|_ctx: &Ctx| panic!("refill defect")),

@@ -242,6 +242,15 @@ fn missing_service_does_not_compile() {
     )
     .expect("scratch manifest");
     std::fs::copy(&fixture, dir.join("src/lib.rs")).expect("scratch lib");
+    // Pin the scratch resolve to the workspace lockfile: without it cargo
+    // re-resolves the path dependency's transitive graph fresh, and a yanked
+    // version (pin-project-lite 0.2.17) fails the resolve offline before the
+    // fixture is even compiled. The lockfile's pins are exempt from the yank.
+    std::fs::copy(
+        format!("{manifest}/../../Cargo.lock"),
+        dir.join("Cargo.lock"),
+    )
+    .expect("scratch lockfile");
 
     let out = std::process::Command::new("cargo")
         .args([
@@ -294,6 +303,15 @@ fn provide_wrong_order_fails_with_clear_error() {
     )
     .expect("scratch manifest");
     std::fs::copy(&fixture, dir.join("src/lib.rs")).expect("scratch lib");
+    // Pin the scratch resolve to the workspace lockfile: without it cargo
+    // re-resolves the path dependency's transitive graph fresh, and a yanked
+    // version (pin-project-lite 0.2.17) fails the resolve offline before the
+    // fixture is even compiled. The lockfile's pins are exempt from the yank.
+    std::fs::copy(
+        format!("{manifest}/../../Cargo.lock"),
+        dir.join("Cargo.lock"),
+    )
+    .expect("scratch lockfile");
 
     let out = std::process::Command::new("cargo")
         .args([
