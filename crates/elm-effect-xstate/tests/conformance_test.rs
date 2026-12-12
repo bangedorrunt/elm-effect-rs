@@ -572,6 +572,14 @@ const FEATURES: &[Feature] = &[
         cases: &["transition_targeting_one_region_keeps_the_sibling"],
     },
     Feature {
+        name: "parallel_entry_from_outside",
+        fixture: "parallel.json",
+        cases: &[
+            "entering_a_region_from_outside_enters_every_region",
+            "entering_a_later_region_from_outside_enters_the_earlier_ones_first",
+        ],
+    },
+    Feature {
         name: "parallel_cross_region",
         fixture: "parallel.json",
         cases: &["cross_region_transition_keeps_the_source_region"],

@@ -832,13 +832,21 @@ where
                     }
                     None => {
                         let boundary = self.parent_of(id);
-                        for fallback in node.initial_targets.clone() {
+                        let fallbacks = node.initial_targets.clone();
+                        let pending: BTreeSet<S> = fallbacks
+                            .iter()
+                            .flat_map(|t| {
+                                self.path_from_root(t).iter().cloned().collect::<Vec<_>>()
+                            })
+                            .collect();
+                        for fallback in fallbacks {
                             if fallback == *id {
                                 continue;
                             }
                             self.enter_from_domain(
                                 &fallback,
                                 boundary.as_ref(),
+                                &pending,
                                 state,
                                 entered,
                                 event,
@@ -880,19 +888,27 @@ where
     }
 
     /// Enter the path from the transition domain down to the target.
+    ///
+    /// A parallel state on the path (the domain included) also enters its
+    /// other regions: those not already active and not on the way to another
+    /// target of the same microstep (`pending`). Regions before the path's
+    /// region are entered before it and regions after it once the target is
+    /// in, so entry follows document order.
+    #[allow(clippy::too_many_arguments)]
     fn enter_from_domain(
         &self,
         target: &S,
         domain: Option<&S>,
+        pending: &BTreeSet<S>,
         state: &mut MachineState<S, C>,
         entered: &mut BTreeSet<S>,
         event: Option<&E>,
         out: &mut Outbox<'_, S, CMD, E>,
     ) {
         let full_path = self.path_from_root(target);
-        let path = match domain.and_then(|d| full_path.iter().position(|node| node == d)) {
-            Some(position) => &full_path[position + 1..],
-            None => full_path.as_ref(),
+        let (above, path) = match domain.and_then(|d| full_path.iter().position(|node| node == d)) {
+            Some(position) => (Some(&full_path[position]), &full_path[position + 1..]),
+            None => (None, full_path.as_ref()),
         };
         let Some((last, ancestors)) = path.split_last() else {
             if domain == Some(target) {
@@ -900,10 +916,49 @@ where
             }
             return;
         };
-        for ancestor in ancestors {
+        let mut later: Vec<S> = Vec::new();
+        let regions = |parent: &S,
+                       next: &S,
+                       state: &mut MachineState<S, C>,
+                       entered: &mut BTreeSet<S>,
+                       out: &mut Outbox<'_, S, CMD, E>,
+                       later: &mut Vec<S>| {
+            // A history target restores (or defaults) the regions itself.
+            if self.node_type(parent) != StateNodeType::Parallel || self.is_history(next) {
+                return;
+            }
+            let mut after = Vec::new();
+            let mut seen_next = false;
+            for child in self.children(parent) {
+                if child == next {
+                    seen_next = true;
+                } else if !self.is_history(child)
+                    && !entered.contains(child)
+                    && !pending.contains(child)
+                {
+                    if seen_next {
+                        after.push(child.clone());
+                    } else {
+                        self.enter_target(child, state, entered, event, out);
+                    }
+                }
+            }
+            // Deepest regions are entered first, so push in reverse.
+            later.extend(after.into_iter().rev());
+        };
+        if let Some(above) = above {
+            regions(above, &path[0], state, entered, out, &mut later);
+        }
+        for (index, ancestor) in ancestors.iter().enumerate() {
             self.enter_self(ancestor, state, entered, event, out);
+            regions(ancestor, &path[index + 1], state, entered, out, &mut later);
         }
         self.enter_target(last, state, entered, event, out);
+        while let Some(region) = later.pop() {
+            if !entered.contains(&region) {
+                self.enter_target(&region, state, entered, event, out);
+            }
+        }
     }
 
     /// Re-enter the default children of a state that stays active across a
@@ -1008,6 +1063,17 @@ where
         }
 
         let mut entered = self.active_nodes(&state.configuration);
+        let pending: BTreeSet<S> = selections
+            .iter()
+            .filter(|selection| !selection.transition.is_targetless())
+            .flat_map(|selection| selection.transition.target_states())
+            .flat_map(|target| {
+                self.path_from_root(target)
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .collect();
         for (selection, domain) in selections.iter().zip(domains) {
             if selection.transition.is_targetless() {
                 continue;
@@ -1016,6 +1082,7 @@ where
                 self.enter_from_domain(
                     target,
                     domain.as_ref(),
+                    &pending,
                     state,
                     &mut entered,
                     Some(event),

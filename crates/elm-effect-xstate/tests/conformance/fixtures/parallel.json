@@ -1537,5 +1537,165 @@
     ],
     "trace": []
   }
+},
+{
+  "name": "entering_a_region_from_outside_enters_every_region",
+  "description": "Proves a transition from outside targeting a leaf in one region also enters the parallel node's other regions at their initial states, in document order",
+  "machine": {
+    "initial": "Off",
+    "context": {
+      "log": []
+    },
+    "states": {
+      "Off": {
+        "exit": [
+          "exit_off"
+        ],
+        "on": {
+          "GO": {
+            "target": "A2"
+          }
+        }
+      },
+      "P": {
+        "type": "parallel",
+        "entry": [
+          "enter_p"
+        ]
+      },
+      "A": {
+        "type": "compound",
+        "initial": "A1",
+        "parent": "P",
+        "entry": [
+          "enter_a"
+        ]
+      },
+      "A1": {
+        "parent": "A",
+        "entry": [
+          "enter_a1"
+        ]
+      },
+      "A2": {
+        "parent": "A",
+        "entry": [
+          "enter_a2"
+        ]
+      },
+      "B": {
+        "type": "compound",
+        "initial": "B1",
+        "parent": "P",
+        "entry": [
+          "enter_b"
+        ]
+      },
+      "B1": {
+        "parent": "B",
+        "entry": [
+          "enter_b1"
+        ]
+      }
+    }
+  },
+  "events": [
+    {
+      "type": "GO"
+    }
+  ],
+  "expected": {
+    "final_state": "A2",
+    "final_states": [
+      "A2",
+      "B1"
+    ],
+    "trace": [
+      "exit_off",
+      "enter_p",
+      "enter_a",
+      "enter_a2",
+      "enter_b",
+      "enter_b1"
+    ]
+  }
+},
+{
+  "name": "entering_a_later_region_from_outside_enters_the_earlier_ones_first",
+  "description": "Proves a transition from outside targeting the second region enters the first region at its initial state before the target, as upstream document order does",
+  "machine": {
+    "initial": "Off",
+    "context": {
+      "log": []
+    },
+    "states": {
+      "Off": {
+        "on": {
+          "GO": {
+            "target": "B2"
+          }
+        }
+      },
+      "P": {
+        "type": "parallel",
+        "entry": [
+          "enter_p"
+        ]
+      },
+      "A": {
+        "type": "compound",
+        "initial": "A1",
+        "parent": "P",
+        "entry": [
+          "enter_a"
+        ]
+      },
+      "A1": {
+        "parent": "A",
+        "entry": [
+          "enter_a1"
+        ]
+      },
+      "B": {
+        "type": "compound",
+        "initial": "B1",
+        "parent": "P",
+        "entry": [
+          "enter_b"
+        ]
+      },
+      "B1": {
+        "parent": "B",
+        "entry": [
+          "enter_b1"
+        ]
+      },
+      "B2": {
+        "parent": "B",
+        "entry": [
+          "enter_b2"
+        ]
+      }
+    }
+  },
+  "events": [
+    {
+      "type": "GO"
+    }
+  ],
+  "expected": {
+    "final_state": "A1",
+    "final_states": [
+      "A1",
+      "B2"
+    ],
+    "trace": [
+      "enter_p",
+      "enter_a",
+      "enter_a1",
+      "enter_b",
+      "enter_b2"
+    ]
+  }
 }
 ]
