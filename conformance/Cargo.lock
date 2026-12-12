@@ -377,6 +377,7 @@ dependencies = [
 name = "elm-effect-conformance"
 version = "0.4.4"
 dependencies = [
+ "elm-effect",
  "elm-effect-journal",
  "elm-effect-xstate",
  "serde",

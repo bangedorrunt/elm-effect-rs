@@ -25,7 +25,7 @@ commit = "7e44af16a18e3cf107b567ccf0849d54f75493b9"
 version = "effect@4.2.1"
 checked = "2026-12-12"
 watch = ["packages/effect/src/Schedule.ts", "packages/effect/src/Effect.ts", "packages/effect/src/Cause.ts", "packages/effect/src/Exit.ts", "packages/effect/src/Scope.ts"]
-evidence = ["docs/parity/law_matrix.toml", "docs/parity/kernel-envelope.md"]
+evidence = ["conformance/tests/effect_schedule.rs", "conformance/effect/oracle.ts", "docs/parity/law_matrix.toml", "docs/parity/kernel-envelope.md"]
 
 [tear]
 repo = "https://github.com/anomalyco/tear"

@@ -7,9 +7,9 @@ name: conformance
 on:
   push:
     branches: [main]
-    paths: ["conformance/**", "spec/**", "crates/elm-effect-journal/**", "crates/elm-effect-xstate/**", "docs/parity/upstream.toml", ".github/workflows/conformance.yml"]
+    paths: ["conformance/**", "spec/**", "crates/elm-effect-journal/**", "crates/elm-effect-xstate/**", "crates/elm-effect/**", "docs/parity/upstream.toml", ".github/workflows/conformance.yml"]
   pull_request:
-    paths: ["conformance/**", "spec/**", "crates/elm-effect-journal/**", "crates/elm-effect-xstate/**", "docs/parity/upstream.toml", ".github/workflows/conformance.yml"]
+    paths: ["conformance/**", "spec/**", "crates/elm-effect-journal/**", "crates/elm-effect-xstate/**", "crates/elm-effect/**", "docs/parity/upstream.toml", ".github/workflows/conformance.yml"]
   schedule:
     - cron: "0 20 * * 0"
   workflow_dispatch:
@@ -19,6 +19,7 @@ env:
   TEAR_REV: e8c9fd336f85c892714818a180f191b2e4f6d444
   SPOCK_VERSION: 0.16.0
   XSTATE_COMMIT: 801fd71bb79cdd2d09e9c3dc62804c99546c8841
+  EFFECT_COMMIT: 7e44af16a18e3cf107b567ccf0849d54f75493b9
 
 jobs:
   models:
@@ -45,10 +46,17 @@ jobs:
           echo "XSTATE_MODULE=$RUNNER_TEMP/xstate/packages/core/src/index.ts" >> "$GITHUB_ENV"
           echo "XSTATE_RUNNER=bun" >> "$GITHUB_ENV"
 
+      - name: Effect source at the pinned commit
+        run: |
+          git init -q "$RUNNER_TEMP/effect"
+          git -C "$RUNNER_TEMP/effect" fetch -q --depth 1 https://github.com/Effect-TS/effect "$EFFECT_COMMIT"
+          git -C "$RUNNER_TEMP/effect" checkout -q FETCH_HEAD
+          echo "EFFECT_SRC=$RUNNER_TEMP/effect/packages/effect/src" >> "$GITHUB_ENV"
+
       - name: Spock (model check + proofs)
         run: spock check spec/
 
-      - name: Spock trace checks and the XState differential
+      - name: Spock trace checks and the XState and Effect differentials
         run: cargo test --release --manifest-path conformance/Cargo.toml
 
       - name: Tear model tests

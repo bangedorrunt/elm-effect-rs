@@ -90,3 +90,29 @@ X1, X2, X5 and X6 are one design question: whether to port upstream's
 `getTransitionDomain` and exit-set conflict rules. X3 and X8 are separate.
 Each has a matching branch in `known` in the differential;
 `XSTATE_KNOWN=fail` makes them fail again.
+
+## Effect (elm-effect `Schedule`, `retry`, `repeat`)
+
+Upstream: `Effect-TS/effect` `packages/effect` (effect@4.2.1) at the commit
+pinned in `docs/parity/upstream.toml`. The wider kernel claim is tracked in
+`docs/parity/kernel-envelope.md` and `docs/parity/law_matrix.toml`; this
+section covers the schedule differential.
+
+Evidence:
+
+- `conformance/tests/effect_schedule.rs`: tear-pbt generates schedule terms
+  (`recurs`, `spaced`, `exponential`, `fixed`, `windowed`, `during`,
+  `duration`, `once`, `upTo`, `max`, `min`, `concat`, nested two deep) and
+  steps ours and upstream (`conformance/effect/oracle.ts`, run on the pinned
+  source with bun) side by side. Each step's delay, and where the schedule
+  stops, must agree. 10 × 500 generated schedules agree; a planted one
+  millisecond error in `spaced` is caught at once.
+- `crates/elm-effect/tests/schedule.rs`: regression tests for the two fixes
+  below.
+
+### Fixed
+
+| Id | Case | Was | Now |
+|---|---|---|---|
+| E1 | The same `Schedule` value used for more than one `retry`, `repeat` or `to_step` | Counters were shared, so the second retry with `recurs(2)` ran once instead of three times | Every run starts from fresh state, as `Schedule.toStep` does upstream (`a_reused_policy_starts_fresh_on_every_run`) |
+| E2 | Waiting between `retry` and `repeat` attempts | Slept on the wall clock (`std::thread::sleep`) and ignored interrupts until the wait ended | Waits on the clock in scope, so a provided `TestClock` drives it, and an interrupt ends the wait (`retry_and_repeat_wait_on_the_provided_clock`, `an_interrupt_ends_a_retry_backoff`) |

@@ -34,3 +34,11 @@ git clone https://github.com/statelyai/xstate /tmp/xstate   # check out the pin
 XSTATE_MODULE=/tmp/xstate/packages/core/src/index.ts XSTATE_RUNNER=bun \
   cargo test --manifest-path conformance/Cargo.toml --test xstate_differential
 ```
+
+The Effect schedule differential needs bun and Effect's source at the pin:
+
+```bash
+git clone https://github.com/Effect-TS/effect /tmp/effect   # check out the pin
+EFFECT_SRC=/tmp/effect/packages/effect/src \
+  cargo test --release --manifest-path conformance/Cargo.toml --test effect_schedule
+```
