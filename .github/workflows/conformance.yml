@@ -1,0 +1,57 @@
+name: conformance
+
+# Upstream conformance evidence (docs/parity/conformance.md): Tear model tests
+# and Spock specs, plus a weekly check for upstream drift since the pins in
+# docs/parity/upstream.toml.
+
+on:
+  push:
+    branches: [main]
+    paths: ["conformance/**", "spec/**", "crates/elm-effect-journal/**", "docs/parity/upstream.toml", ".github/workflows/conformance.yml"]
+  pull_request:
+    paths: ["conformance/**", "spec/**", "crates/elm-effect-journal/**", "docs/parity/upstream.toml", ".github/workflows/conformance.yml"]
+  schedule:
+    - cron: "0 20 * * 0"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  TEAR_REV: e8c9fd336f85c892714818a180f191b2e4f6d444
+  SPOCK_VERSION: 0.16.0
+
+jobs:
+  models:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: rustup show active-toolchain
+
+      - name: Tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y z3
+          cargo install --locked --git https://github.com/anomalyco/tear --rev "$TEAR_REV" tear-cli
+          cargo install --locked spock-cli --version "$SPOCK_VERSION"
+
+      - name: Spock (model check + proofs)
+        run: spock check spec/
+
+      - name: Trace checks (Rust runs against the Spock model)
+        run: cargo test --manifest-path conformance/Cargo.toml
+
+      - name: Tear model tests
+        run: tear test conformance/Cargo.toml --runs 1000
+
+      - name: Lints
+        run: |
+          cargo clippy --manifest-path conformance/Cargo.toml --all-targets -- -D warnings
+          cargo fmt --manifest-path conformance/Cargo.toml -- --check
+
+  upstream-drift:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Changes upstream since the pins
+        run: scripts/upstream-drift.sh

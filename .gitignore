@@ -5,3 +5,6 @@
 .lavish/
 __pycache__/
 *.pyc
+conformance/target/
+.tear-failures/
+.spock-cache/

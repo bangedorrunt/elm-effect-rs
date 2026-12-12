@@ -1,0 +1,316 @@
+// The Durable Streams idempotent-producer and closure rules, as one log.
+//
+// Upstream: durable-streams/durable-streams PROTOCOL.md §4.1, §5.2.1, §5.3,
+// and the reference server's order of checks (packages/server/src/store.ts,
+// `append` and `validateProducer`). Pin: docs/parity/upstream.toml.
+//
+// `UPSTREAM = true` is the protocol. `UPSTREAM = false` is this repo's
+// DurableLog (crates/elm-effect-journal/src/durable_log.rs), with its five
+// documented divergences (D1, D2, D4, D5, D6 in docs/parity/conformance.md).
+// Both satisfy the same safety invariants; they differ only in which reply a
+// rejected append gets and in D5's close. Rust runs are trace-checked against
+// the `ours` model by conformance/tests/durable_producer_trace.rs.
+
+type Producer;
+
+const EPOCHS: Nat;
+const SEQS: Nat;
+const BODIES: Nat;
+const UPSTREAM: Bool;
+// Planted-bug switch: `false` drops zombie fencing. Only `no_fencing` sets it.
+const FENCE: Bool;
+
+type Epoch = 0..EPOCHS;
+
+type SeqNo = 0..SEQS;
+
+type Body = 0..BODIES;
+
+// The reply the protocol gives one append, by status code.
+type Reply =
+    | NoReply
+    | Fresh // 200
+    | Duplicate // 204
+    | Mismatch // ours only: same triple, other bytes (stricter than 204)
+    | Stale // 403
+    | BadEpochSeq // 400: a new epoch must start at seq 0
+    | Gap // 409 sequence gap
+    | Closed // 409 Stream-Closed
+
+struct Entry {
+    p: Producer,
+    epoch: Epoch,
+    seq: SeqNo,
+    body: Body,
+}
+
+struct Prod {
+    known: Bool,
+    epoch: Epoch,
+    last: SeqNo,
+}
+
+struct State {
+    // Records still readable, oldest first, and every record ever accepted.
+    log: Seq<Entry>,
+    accepted: Set<Entry>,
+    prod: Map<Producer, Prod>,
+    closed: Bool,
+    closed_by: Option<(Producer, Epoch, SeqNo)>,
+    reply: Reply,
+}
+
+fn none_closed() -> Option<(Producer, Epoch, SeqNo)> {
+    None
+}
+
+impl State {
+    action init() -> State {
+        State {
+            log: [],
+            accepted: {},
+            prod: {p -> Prod { known: false, epoch: 0, last: 0 } for p: Producer},
+            closed: false,
+            closed_by: none_closed(),
+            reply: NoReply,
+        }
+    }
+
+    // Was this exact triple accepted, with any body?
+    fn seen(self, p: Producer, e: Epoch, s: SeqNo) -> Bool {
+        exists a in self.accepted {
+            a.p == p && a.epoch == e && a.seq == s
+        }
+    }
+
+    fn seen_with(self, p: Producer, e: Epoch, s: SeqNo, b: Body) -> Bool {
+        Entry { p: p, epoch: e, seq: s, body: b } in self.accepted
+    }
+
+    // Is this triple's record still in the readable log?
+    fn retained(self, p: Producer, e: Epoch, s: SeqNo) -> Bool {
+        exists i in 0..self.log.len() {
+            self.log[i].p == p && self.log[i].epoch == e && self.log[i].seq == s
+        }
+    }
+
+    // The verdict for an append on an open stream (validateProducer).
+    fn verdict(self, p: Producer, e: Epoch, s: SeqNo, b: Body) -> Reply {
+        let st = self.prod[p];
+        if !st.known {
+            if s == 0 { Fresh } else { Gap }
+        } else if e < st.epoch && FENCE {
+            Stale
+        } else if e > st.epoch || (e < st.epoch && !FENCE) {
+            if s == 0 { Fresh } else if UPSTREAM { BadEpochSeq } else { Gap }
+        } else if s <= st.last {
+            if UPSTREAM {
+                Duplicate
+            } else if !self.retained(p, e, s) {
+                Gap // D1
+            } else if self.seen_with(p, e, s, b) {
+                Duplicate
+            } else {
+                Mismatch
+            }
+        } else if s == st.last + 1 {
+            Fresh
+        } else {
+            Gap
+        }
+    }
+
+    // The verdict for an append on a closed stream.
+    fn closed_verdict(self, p: Producer, e: Epoch, s: SeqNo, b: Body) -> Reply {
+        let closer = self.closed_by == Some((p, e, s));
+        if UPSTREAM {
+            if closer { Duplicate } else { Closed }
+        } else if self.prod[p].known && e < self.prod[p].epoch {
+            Stale // D4
+        } else if self.retained(p, e, s) && !self.seen_with(p, e, s, b) {
+            Mismatch // D6
+        } else if closer && self.retained(p, e, s) {
+            Duplicate
+        } else {
+            Closed // D1: a compacted closer replays as Closed
+        }
+    }
+
+    fn accept(self, p: Producer, e: Epoch, s: SeqNo, b: Body) -> State {
+        let entry = Entry { p: p, epoch: e, seq: s, body: b };
+        Self {
+            ..self,
+            log: self.log.push(entry),
+            accepted: self.accepted | {entry},
+            prod: self.prod.update(p, Prod { known: true, epoch: e, last: s }),
+            reply: Fresh,
+        }
+    }
+
+    action append(self, p: Producer, e: Epoch, s: SeqNo, b: Body) -> State {
+        if self.closed {
+            Self {
+                ..self,
+                reply: self.closed_verdict(p, e, s, b),
+            }
+        } else {
+            let r = self.verdict(p, e, s, b);
+            if r == Fresh {
+                self.accept(p, e, s, b)
+            } else {
+                Self {
+                    ..self,
+                    reply: r,
+                }
+            }
+        }
+    }
+
+    action append_close(self, p: Producer, e: Epoch, s: SeqNo, b: Body) -> State {
+        if self.closed {
+            Self {
+                ..self,
+                reply: self.closed_verdict(p, e, s, b),
+            }
+        } else {
+            let r = self.verdict(p, e, s, b);
+            if r == Fresh {
+                let n = self.accept(p, e, s, b);
+                Self {
+                    ..n,
+                    closed: true,
+                    closed_by: Some((p, e, s)),
+                }
+            } else if r == Duplicate && !UPSTREAM {
+                // D5: ours closes on a duplicate final append.
+                Self {
+                    ..self,
+                    reply: r,
+                    closed: true,
+                    closed_by: Some((p, e, s)),
+                }
+            } else {
+                Self {
+                    ..self,
+                    reply: r,
+                }
+            }
+        }
+    }
+
+    action close(self) -> State {
+        Self {
+            ..self,
+            closed: true,
+            reply: NoReply,
+        }
+    }
+
+    // Retention: drop the oldest readable record. Producer state stays.
+    action compact(self) -> State {
+        require self.log.len() > 0;
+        Self {
+            ..self,
+            log: self.log.tail(),
+            reply: NoReply,
+        }
+    }
+
+    action write(self) -> State {
+        any p: Producer,
+        e: Epoch,
+        s: SeqNo,
+        b: Body { self.append(p, e, s, b), self.append_close(p, e, s, b) }
+    }
+
+    action next(self) -> State {
+        any { self.write(), self.close(), self.compact() }
+    }
+
+    // ---- What must hold, upstream and ours alike ----
+
+    // Exactly once: no triple is accepted twice, with any body.
+    fn exactly_once(self) -> Bool {
+        all x in self.accepted {
+            all y in self.accepted {
+                (x.p == y.p && x.epoch == y.epoch && x.seq == y.seq) ==> x == y
+            }
+        }
+    }
+
+    // Within an epoch, a producer's accepted seqs are 0..=last, no holes.
+    fn no_holes(self) -> Bool {
+        all a in self.accepted {
+            a.seq == 0
+            || exists b in self.accepted {
+                b.p == a.p && b.epoch == a.epoch && b.seq + 1 == a.seq
+            }
+        }
+    }
+
+    // A producer's current epoch is the newest it ever wrote under.
+    fn epoch_is_max(self) -> Bool {
+        all a in self.accepted {
+            self.prod[a.p].known && a.epoch <= self.prod[a.p].epoch
+        }
+    }
+
+    // The closing triple, if any, was accepted.
+    fn closer_was_accepted(self) -> Bool {
+        match self.closed_by {
+            None => true,
+            Some((p, e, s)) => self.closed && self.seen(p, e, s),
+        }
+    }
+
+    // Closure is monotonic, and nothing is accepted after it.
+    fn closure_is_final(self, next: State) -> Bool {
+        (self.closed ==> next.closed) && (self.closed ==> next.accepted == self.accepted)
+    }
+
+    // A zombie never writes: a stale epoch adds nothing.
+    fn fencing(self, next: State) -> Bool {
+        next.reply == Stale ==> next.accepted == self.accepted
+    }
+
+    fn small(self) -> Bool {
+        self.accepted.len() <= 3
+    }
+}
+
+model upstream {
+    type Producer = {a, b};
+    const EPOCHS = 2;
+    const SEQS = 3;
+    const BODIES = 2;
+    const UPSTREAM = true;
+    const FENCE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::exactly_once,
+        State::no_holes,
+        State::epoch_is_max,
+        State::closer_was_accepted,
+    ];
+    step_properties = [
+        State::closure_is_final,
+        State::fencing,
+    ];
+    constraints = [State::small];
+    symmetry = [Producer];
+    deadlock = false;
+}
+
+model ours {
+    ..upstream;
+    const UPSTREAM = false;
+}
+
+// The check can fail: without fencing a zombie's write rolls the producer's
+// epoch back, and `epoch_is_max` reports the shortest such run.
+model no_fencing {
+    ..upstream;
+    const FENCE = false;
+    expect = invariant(State::epoch_is_max);
+}

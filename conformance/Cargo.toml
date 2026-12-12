@@ -1,0 +1,29 @@
+# Upstream-conformance harness: Tear model tests (a tear-host binary),
+# Tear property tests, and Spock trace checks against `../spec`.
+#
+# Its own workspace on purpose: it pulls tear from Git and spock from
+# crates.io, and neither should land in the library crates' dependency graph.
+# Run it with `scripts/conformance.sh` (see docs/parity/conformance.md).
+[package]
+name = "elm-effect-conformance"
+version = "0.4.4"
+edition = "2024"
+publish = false
+license = "MIT"
+description = "Upstream-conformance models and properties for elm-effect-rs (Tear + Spock)"
+
+[workspace]
+
+[[bin]]
+name = "conformance-host"
+path = "src/main.rs"
+
+[dependencies]
+elm-effect-journal = { path = "../crates/elm-effect-journal" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tear-host = { git = "https://github.com/anomalyco/tear", rev = "e8c9fd336f85c892714818a180f191b2e4f6d444" }
+
+[dev-dependencies]
+tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "e8c9fd336f85c892714818a180f191b2e4f6d444" }
+spock_trace = "0.16"

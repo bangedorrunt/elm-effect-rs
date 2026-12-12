@@ -1,0 +1,112 @@
+// Unbounded proof of the Durable Streams idempotent-producer rules
+// (PROTOCOL.md §5.2.1), for any set of producers and any epochs and seqs.
+//
+// This is the abstract core of spec/durable_producer.spock: no log, no
+// bodies, no closure; just the producer table and the set of accepted
+// triples. `spock prove` (or bare `spock`) proves it by induction.
+
+type Producer;
+
+// Left unbound in `proof`: the proof holds for every bound.
+const MAXE: Nat;
+const MAXS: Nat;
+// Planted-bug switch: `false` lets a restart reuse any epoch (no fencing).
+const FENCE: Bool;
+
+struct Prod {
+    known: Bool,
+    epoch: Nat,
+    last: Nat,
+}
+
+struct Triple {
+    p: Producer,
+    epoch: Nat,
+    seq: Nat,
+}
+
+struct State {
+    prod: Map<Producer, Prod>,
+    accepted: Set<Triple>,
+}
+
+impl State {
+    action init() -> State {
+        State {
+            prod: {p -> Prod { known: false, epoch: 0, last: 0 } for p: Producer},
+            accepted: {},
+        }
+    }
+
+    // validateProducer, accepting branches only: a rejected append is a
+    // stutter here, which is exactly what fencing and dedupe promise.
+    action append(self, p: Producer, e: Nat, s: Nat) -> State {
+        let st = self.prod[p];
+        require (!st.known && s == 0)
+        || (st.known && (e > st.epoch || !FENCE) && s == 0)
+        || (st.known && e == st.epoch && s == st.last + 1);
+        Self {
+            ..self,
+            prod: self.prod.update(p, Prod { known: true, epoch: e, last: s }),
+            accepted: self.accepted | {Triple { p: p, epoch: e, seq: s }},
+        }
+    }
+
+    action next(self) -> State {
+        any p: Producer,
+        e: 0..MAXE,
+        s: 0..MAXS {
+            self.append(p, e, s)
+        }
+    }
+
+    // Nothing accepted is at or above the producer's frontier.
+    fn below_frontier(self) -> Bool {
+        all t in self.accepted {
+            self.prod[t.p].known
+            && (
+                t.epoch < self.prod[t.p].epoch
+                || (t.epoch == self.prod[t.p].epoch && t.seq <= self.prod[t.p].last)
+            )
+        }
+    }
+
+    // A zombie can't write: every accepted epoch is at most the current one.
+    fn epoch_is_max(self) -> Bool {
+        all t in self.accepted {
+            self.prod[t.p].known && t.epoch <= self.prod[t.p].epoch
+        }
+    }
+
+    // The frontier itself was accepted.
+    fn frontier_accepted(self) -> Bool {
+        all p: Producer {
+            self.prod[p].known
+            ==> Triple { p: p, epoch: self.prod[p].epoch, seq: self.prod[p].last } in self.accepted
+        }
+    }
+}
+
+// For every set of producers, by induction.
+model proof {
+    const FENCE = true;
+    init = State::init;
+    next = State::next;
+    invariants = [
+        State::below_frontier,
+        State::epoch_is_max,
+        State::frontier_accepted,
+    ];
+    deadlock = false;
+}
+
+// The check can fail: without fencing, a zombie's write is accepted below
+// the producer's frontier, in a small concrete model.
+model no_fencing {
+    ..proof;
+    type Producer = {a};
+    const MAXE = 2;
+    const MAXS = 2;
+    const FENCE = false;
+    expect = invariant(State::below_frontier);
+}

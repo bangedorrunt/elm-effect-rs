@@ -1,0 +1,35 @@
+# Upstream sources the conformance evidence was checked against.
+# `scripts/upstream-drift.sh` clones each repo, compares `commit` with the
+# current default branch, and lists changes under `watch` since the pin.
+# After reviewing a drift report, update `commit`/`version`/`checked` and the
+# matching rows in docs/parity/conformance.md.
+
+[durable-streams]
+repo = "https://github.com/durable-streams/durable-streams"
+commit = "461b40267aabd644558f9b19dbb9507dd5f691cf"
+checked = "2026-12-12"
+watch = ["PROTOCOL.md", "packages/server/src/store.ts"]
+evidence = ["conformance/src/durable_log.rs", "spec/durable_producer.spock", "spec/producer_fencing_proof.spock"]
+
+[xstate]
+repo = "https://github.com/statelyai/xstate"
+commit = "801fd71bb79cdd2d09e9c3dc62804c99546c8841"
+version = "xstate@6.0.0-beta.12"
+checked = "2026-12-12"
+watch = ["packages/core/src"]
+evidence = ["scripts/xstate-differential", "crates/elm-effect-xstate/tests/conformance_test.rs"]
+
+[effect]
+repo = "https://github.com/Effect-TS/effect"
+commit = "7e44af16a18e3cf107b567ccf0849d54f75493b9"
+version = "effect@4.2.1"
+checked = "2026-12-12"
+watch = ["packages/effect/src/Schedule.ts", "packages/effect/src/Effect.ts", "packages/effect/src/Cause.ts", "packages/effect/src/Exit.ts", "packages/effect/src/Scope.ts"]
+evidence = ["docs/parity/law_matrix.toml", "docs/parity/kernel-envelope.md"]
+
+[tear]
+repo = "https://github.com/anomalyco/tear"
+commit = "e8c9fd336f85c892714818a180f191b2e4f6d444"
+checked = "2026-12-12"
+watch = []
+evidence = ["conformance/Cargo.toml"]
