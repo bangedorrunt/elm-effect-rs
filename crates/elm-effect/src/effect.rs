@@ -1193,6 +1193,21 @@ struct Sleep {
 impl<E: Send + 'static> ErasedStep<(), E> for Sleep {
     fn run_erased(self: Box<Self>, scope: &crate::service::Services) -> Result<(), Cause<E>> {
         let Self { duration } = *self;
+        sleep_on_ambient_clock(scope, duration)
+    }
+}
+
+/// Park on the clock in scope for `duration`, answering an interrupt cause
+/// when the fiber is interrupted outside a masked region first.
+///
+/// `Effect.sleep` and the schedule drivers (`retry`, `repeat`) share this, so
+/// a provided `TestClock` drives their waits as it does in Effect 4, where
+/// both go through `Clock.sleep`.
+pub(crate) fn sleep_on_ambient_clock<E: Send + 'static>(
+    scope: &crate::service::Services,
+    duration: crate::Duration,
+) -> Result<(), Cause<E>> {
+    {
         let clock = ambient_clock(scope);
         let fiber = ambient_fiber(scope);
         let outcome = match &fiber {

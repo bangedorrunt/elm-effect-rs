@@ -600,3 +600,148 @@ fn windowed_trails_the_boundary() {
         vec![1_000, 500, 500, 500, 500, 0]
     );
 }
+
+/// Effect 4's `toStep` builds fresh step state on every run, so one policy
+/// value can back many retries. Every run of a reused policy (and of each
+/// stateful combinator in it) gets the full budget.
+#[test]
+fn a_reused_policy_starts_fresh_on_every_run() {
+    let attempts = |policy: Schedule<String, ()>| {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let _ = Runtime::run(retry(
+            move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Effect::<u32, String, ()>::fail("x".to_string())
+            },
+            policy,
+        ));
+        calls.load(Ordering::SeqCst)
+    };
+    let policies: Vec<Schedule<String, ()>> = vec![
+        Schedule::recurs(2).ignore_output(),
+        Schedule::spaced(Duration::ZERO)
+            .up_to_times(2)
+            .ignore_output(),
+        Schedule::recurs(1)
+            .concat(Schedule::recurs(1))
+            .ignore_output(),
+        Schedule::recurs(2).max(Schedule::recurs(5)).ignore_output(),
+        Schedule::recurs(2).min(Schedule::recurs(1)).ignore_output(),
+    ];
+    for policy in policies {
+        for run in 1..=3 {
+            assert_eq!(attempts(policy.clone()), 3, "run {run}");
+        }
+    }
+
+    // `to_step` is a fresh run too, while stepping the value itself keeps
+    // advancing that value.
+    let policy = Schedule::<(), u64>::recurs(1);
+    for _ in 0..2 {
+        let mut stepper = policy.to_step();
+        assert!(matches!(stepper.step(0.0, &()), Decision::Continue { .. }));
+        assert!(matches!(stepper.step(0.0, &()), Decision::Done { .. }));
+    }
+    assert!(matches!(policy.step(0.0, &()), Decision::Continue { .. }));
+    assert!(matches!(policy.step(0.0, &()), Decision::Done { .. }));
+}
+
+/// Effect 4's `retry` and `repeat` wait through `Clock.sleep`, so a provided
+/// `TestClock` drives the delays: an hour of backoff passes as soon as the
+/// test advances the clock, not after an hour of wall time.
+#[test]
+fn retry_and_repeat_wait_on_the_provided_clock() {
+    use elm_effect::{Clock as ClockTag, ClockImpl, TestClock};
+    use std::sync::atomic::AtomicBool;
+
+    let hour = Duration::from_minutes(60);
+    let clock = Arc::new(TestClock::new());
+    let done = Arc::new(AtomicBool::new(false));
+    {
+        // Advance one hour whenever a waiter parks on the clock.
+        let clock = Arc::clone(&clock);
+        let done = Arc::clone(&done);
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while !done.load(Ordering::SeqCst) && start.elapsed().as_secs() < 30 {
+                if clock.pending_sleepers() > 0 {
+                    clock.adjust(hour);
+                }
+                std::thread::park_timeout(std::time::Duration::from_millis(1));
+            }
+        });
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let make = {
+        let calls = Arc::clone(&calls);
+        move || {
+            if calls.fetch_add(1, Ordering::SeqCst) < 2 {
+                Effect::<u32, String, ClockTag>::fail("flaky".to_string())
+            } else {
+                Effect::succeed(7)
+            }
+        }
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    {
+        let clock = Arc::clone(&clock);
+        std::thread::spawn(move || {
+            let retried = Runtime::run(
+                retry(make, Schedule::spaced(hour))
+                    .provide::<ClockTag, ()>(clock.clone() as Arc<dyn ClockImpl>),
+            );
+            let repeated = Runtime::run(
+                repeat(
+                    || Effect::<u32, String, ClockTag>::succeed(1),
+                    Schedule::spaced(hour).up_to_times(2),
+                )
+                .provide::<ClockTag, ()>(clock as Arc<dyn ClockImpl>),
+            );
+            let _ = tx.send((retried, repeated));
+        });
+    }
+    let answer = rx.recv_timeout(std::time::Duration::from_secs(20));
+    done.store(true, Ordering::SeqCst);
+    let (retried, repeated) = answer.expect("the waits never reached the test clock");
+    assert!(matches!(retried, Exit::Success(7)));
+    assert!(matches!(repeated, Exit::Success(_)));
+    assert_eq!(
+        clock.now_millis(),
+        4 * 3_600_000,
+        "two retries, two repeats"
+    );
+}
+
+/// An interrupt that arrives while a retry waits ends the wait: Effect 4's
+/// `Clock.sleep` is interruptible, so the fiber does not sit out its backoff.
+#[test]
+fn an_interrupt_ends_a_retry_backoff() {
+    let rt = Runtime::new();
+    let started = Arc::new(AtomicUsize::new(0));
+    let make = {
+        let started = Arc::clone(&started);
+        move || {
+            started.fetch_add(1, Ordering::SeqCst);
+            Effect::<u32, String, ()>::fail("down".to_string())
+        }
+    };
+    let fiber =
+        rt.spawn_effect_immediate(retry(make, Schedule::spaced(Duration::from_minutes(60))));
+    let begin = std::time::Instant::now();
+    while started.load(Ordering::SeqCst) == 0 && begin.elapsed().as_secs() < 5 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fiber.interrupt();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(fiber.join());
+    });
+    let exit = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the retry sat out its backoff after the interrupt");
+    assert!(matches!(exit, Exit::Failure(ref cause) if cause.has_interrupts_only()));
+    assert_eq!(started.load(Ordering::SeqCst), 1);
+}

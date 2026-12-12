@@ -5,9 +5,10 @@
 //! closure, like layers): [`retry`] after typed failure, [`repeat`] after
 //! success. Defects and interrupts are never retried.
 //!
-//! Delays block the interpreting thread (`std::thread::sleep`): fibers run
-//! on the blocking pool, so this composes the same way any blocking section
-//! does.
+//! Delays park on the clock in scope (`Clock.sleep` in Effect 4), so a
+//! provided `TestClock` drives them and an interrupt ends the wait. The park
+//! blocks the interpreting thread: fibers run on the blocking pool, so this
+//! composes the same way any blocking section does.
 
 use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
@@ -326,24 +327,79 @@ impl Counters {
 /// One step. `Done` stops the schedule.
 type StepFn<In, Out> = Arc<dyn Fn(&Meta<'_, In>) -> Decision<Out> + Send + Sync + 'static>;
 
+/// Builds a fresh step: new closure state for one run of the schedule.
+type MakeFn<In, Out> = Arc<dyn Fn() -> StepFn<In, Out> + Send + Sync + 'static>;
+
 /// Marker for a driver loop over `A`, failing with `E`, needing `R`.
 type LoopMarker<A, E, R, O> = PhantomData<fn() -> (A, E, R, O)>;
 
 /// A policy as data: each step reads the attempt's input and answers the
 /// next delay plus an output (`retry` and `repeat` drive it).
+///
+/// A schedule value is a description. Every run (`to_step`, `retry`,
+/// `repeat`) starts from fresh counters and fresh combinator state, as each
+/// `Schedule.toStep` does in Effect 4, so one policy can be reused across
+/// runs. [`step`](Self::step) on the value itself advances that value's own
+/// state.
 #[derive(Clone)]
 pub struct Schedule<In: Send + Sync + 'static, Out: Send + 'static> {
     counters: Arc<Mutex<Counters>>,
     step: StepFn<In, Out>,
+    make: MakeFn<In, Out>,
 }
 
 impl<In: Send + Sync + 'static, Out: Send + 'static> Schedule<In, Out> {
     /// A schedule whose step sees its own attempt and timing counters.
+    ///
+    /// `f` is shared by every run, so state it captures is shared too; the
+    /// counters in [`Meta`] are per run.
     pub fn from_step(f: impl Fn(&Meta<'_, In>) -> Decision<Out> + Send + Sync + 'static) -> Self {
+        let step: StepFn<In, Out> = Arc::new(f);
+        Self::from_factory(move || Arc::clone(&step))
+    }
+
+    /// A schedule whose step (and any state it closes over) is built anew
+    /// for every run.
+    fn from_factory(make: impl Fn() -> StepFn<In, Out> + Send + Sync + 'static) -> Self {
+        let make: MakeFn<In, Out> = Arc::new(make);
         Self {
             counters: Arc::new(Mutex::new(Counters::new())),
-            step: Arc::new(f),
+            step: make(),
+            make,
         }
+    }
+
+    /// An independent copy for one run: fresh counters and step state.
+    fn fresh(&self) -> Self {
+        Self {
+            counters: Arc::new(Mutex::new(Counters::new())),
+            step: (self.make)(),
+            make: Arc::clone(&self.make),
+        }
+    }
+
+    /// The same schedule value, sharing its state (a clone that needs no
+    /// `In: Clone`).
+    fn share(&self) -> Self {
+        Self {
+            counters: Arc::clone(&self.counters),
+            step: Arc::clone(&self.step),
+            make: Arc::clone(&self.make),
+        }
+    }
+
+    /// A schedule that steps a fresh copy of `self` per run through `f`.
+    fn wrap<B: Send + 'static>(
+        self,
+        f: impl Fn(&Schedule<In, Out>, &Meta<'_, In>) -> Decision<B> + Send + Sync + 'static,
+    ) -> Schedule<In, B> {
+        let f = Arc::new(f);
+        Schedule::from_factory(move || {
+            let inner = self.fresh();
+            let f = Arc::clone(&f);
+            let step: StepFn<In, B> = Arc::new(move |meta: &Meta<'_, In>| f(&inner, meta));
+            step
+        })
     }
 
     /// Take one step at timestamp `now` (milliseconds), advancing this
@@ -379,7 +435,10 @@ impl<In: Send + Sync + 'static, Out: Send + 'static> Schedule<In, Out> {
     /// `Schedule.toStep`: this schedule's step function over a caller-supplied
     /// timestamp in milliseconds.
     pub fn to_step(&self) -> Stepper<'_, In, Out> {
-        Stepper { schedule: self }
+        Stepper {
+            schedule: self.fresh(),
+            marker: PhantomData,
+        }
     }
 }
 
@@ -387,7 +446,8 @@ impl<In: Send + Sync + 'static, Out: Send + 'static> Schedule<In, Out> {
 /// `toStep`/`toStepWithMetadata`). The schedule's own counters still advance,
 /// so a test can drive it over a virtual clock without sleeping.
 pub struct Stepper<'a, In: Send + Sync + 'static, Out: Send + 'static> {
-    schedule: &'a Schedule<In, Out>,
+    schedule: Schedule<In, Out>,
+    marker: PhantomData<&'a ()>,
 }
 
 impl<'a, In: Send + Sync + 'static, Out: Send + 'static> Stepper<'a, In, Out> {
@@ -492,42 +552,45 @@ impl<In: Send + Sync + 'static> Schedule<In, u64> {
         let window = window.as_millis() as f64;
         // (run start, the time the current window ends): the same two numbers
         // Effect 4 holds in its step closure.
-        let state = Arc::new(Mutex::new((0.0f64, 0.0f64)));
-        Schedule::from_step(move |meta| {
-            if window == 0.0 {
-                return Decision::Continue {
+        Schedule::from_factory(move || {
+            let state = Mutex::new((0.0f64, 0.0f64));
+            let step: StepFn<In, u64> = Arc::new(move |meta: &Meta<'_, In>| {
+                if window == 0.0 {
+                    return Decision::Continue {
+                        output: meta.attempt - 1,
+                        duration: Duration::ZERO,
+                    };
+                }
+                let mut state = state.lock().unwrap();
+                let (start, last_run) = &mut *state;
+                if meta.attempt == 1 {
+                    *start = meta.now;
+                    *last_run = meta.now + window;
+                    return Decision::Continue {
+                        output: 0,
+                        duration: Duration::from_millis(window as u64),
+                    };
+                }
+                let running_behind = meta.now > *last_run + window;
+                let boundary = window - ((meta.now - *start) % window);
+                let delay = if running_behind {
+                    0.0
+                } else if boundary == 0.0 {
+                    window
+                } else {
+                    boundary
+                };
+                *last_run = if running_behind {
+                    meta.now
+                } else {
+                    meta.now + delay
+                };
+                Decision::Continue {
                     output: meta.attempt - 1,
-                    duration: Duration::ZERO,
-                };
-            }
-            let mut state = state.lock().unwrap();
-            let (start, last_run) = &mut *state;
-            if meta.attempt == 1 {
-                *start = meta.now;
-                *last_run = meta.now + window;
-                return Decision::Continue {
-                    output: 0,
-                    duration: Duration::from_millis(window as u64),
-                };
-            }
-            let running_behind = meta.now > *last_run + window;
-            let boundary = window - ((meta.now - *start) % window);
-            let delay = if running_behind {
-                0.0
-            } else if boundary == 0.0 {
-                window
-            } else {
-                boundary
-            };
-            *last_run = if running_behind {
-                meta.now
-            } else {
-                meta.now + delay
-            };
-            Decision::Continue {
-                output: meta.attempt - 1,
-                duration: Duration::from_millis(delay as u64),
-            }
+                    duration: Duration::from_millis(delay as u64),
+                }
+            });
+            step
         })
     }
 }
@@ -616,7 +679,7 @@ impl<In: Send + Sync + 'static, A: Send + 'static> Schedule<In, A> {
         if options.times.is_none() && options.duration.is_none() {
             return self;
         }
-        Schedule::from_step(move |meta| match self.step(meta.now, meta.input) {
+        self.wrap(move |inner, meta| match inner.step(meta.now, meta.input) {
             Decision::Continue { output, duration } => {
                 let exhausted = options.times.is_some_and(|times| meta.attempt > times)
                     || options
@@ -645,7 +708,7 @@ impl<In: Send + Sync + 'static, A: Send + 'static> Schedule<In, A> {
 
     /// Cap every delay at `limit`.
     pub fn capped(self, limit: Duration) -> Self {
-        Schedule::from_step(move |meta| match self.step(meta.now, meta.input) {
+        self.wrap(move |inner, meta| match inner.step(meta.now, meta.input) {
             Decision::Continue { output, duration } => {
                 let capped = duration.as_millis().min(limit.as_millis());
                 Decision::Continue {
@@ -662,7 +725,7 @@ impl<In: Send + Sync + 'static, A: Send + 'static> Schedule<In, A> {
         self,
         f: impl Fn(A) -> B + Send + Sync + 'static,
     ) -> Schedule<In, B> {
-        Schedule::from_step(move |meta| self.step(meta.now, meta.input).map_output(&f))
+        self.wrap(move |inner, meta| inner.step(meta.now, meta.input).map_output(&f))
     }
 
     /// Observe each continuing step's full metadata (`tap`), leaving the
@@ -671,7 +734,7 @@ impl<In: Send + Sync + 'static, A: Send + 'static> Schedule<In, A> {
     where
         F: Fn(&Metadata<'_, In, A>) + Send + Sync + 'static,
     {
-        Schedule::from_step(move |meta| match self.step(meta.now, meta.input) {
+        self.wrap(move |inner, meta| match inner.step(meta.now, meta.input) {
             Decision::Continue { output, duration } => {
                 let full = metadata_of(meta, output, duration);
                 f(&full);
@@ -690,7 +753,7 @@ impl<In: Send + Sync + 'static, A: Send + 'static> Schedule<In, A> {
     where
         F: Fn(&Metadata<'_, In, A>) -> Duration + Send + Sync + 'static,
     {
-        Schedule::from_step(move |meta| match self.step(meta.now, meta.input) {
+        self.wrap(move |inner, meta| match inner.step(meta.now, meta.input) {
             Decision::Continue { output, duration } => {
                 let full = metadata_of(meta, output, duration);
                 let replaced = f(&full);
@@ -709,7 +772,7 @@ impl<In: Send + Sync + 'static, A: Send + 'static> Schedule<In, A> {
     where
         F: Fn(&Metadata<'_, In, A>) -> Duration + Send + Sync + 'static,
     {
-        Schedule::from_step(move |meta| match self.step(meta.now, meta.input) {
+        self.wrap(move |inner, meta| match inner.step(meta.now, meta.input) {
             Decision::Continue { output, duration } => {
                 let full = metadata_of(meta, output, duration);
                 let extra = f(&full);
@@ -729,7 +792,7 @@ impl<In: Send + Sync + 'static, A: Send + 'static> Schedule<In, A> {
     where
         F: Fn(&Metadata<'_, In, A>) -> bool + Send + Sync + 'static,
     {
-        Schedule::from_step(move |meta| match self.step(meta.now, meta.input) {
+        self.wrap(move |inner, meta| match inner.step(meta.now, meta.input) {
             Decision::Continue { output, duration } => {
                 let full = metadata_of(meta, output, duration);
                 if pred(&full) {
@@ -751,7 +814,7 @@ impl<In: Send + Sync + 'static, A: Send + 'static> Schedule<In, A> {
     /// Drivers that stop on a predicate never read the output, and `recurs`
     /// outputs `u64` while `spaced` outputs `()`.
     pub fn ignore_output(self) -> Schedule<In, ()> {
-        Schedule::from_step(move |meta| match self.step(meta.now, meta.input) {
+        self.wrap(move |inner, meta| match inner.step(meta.now, meta.input) {
             Decision::Continue { duration, .. } => Decision::Continue {
                 output: (),
                 duration,
@@ -769,26 +832,31 @@ impl<In: Send + Sync + 'static, A: Send + 'static> Schedule<In, A> {
     ) -> Schedule<In, std::result::Result<B, A>> {
         // 0 while `self` is producing, 1 once it has completed: Effect 4 keeps
         // the same `currentSide` flag in its step closure.
-        let side = Arc::new(Mutex::new(0u8));
-        Schedule::from_step(move |meta| {
-            let mut side = side.lock().unwrap();
-            if *side == 0 {
-                match self.step(meta.now, meta.input) {
-                    Decision::Continue { output, duration } => {
-                        return Decision::Continue {
-                            output: Err(output),
-                            duration,
-                        };
+        Schedule::from_factory(move || {
+            let (first, other) = (self.fresh(), other.fresh());
+            let side = Mutex::new(0u8);
+            let step: StepFn<In, std::result::Result<B, A>> =
+                Arc::new(move |meta: &Meta<'_, In>| {
+                    let mut side = side.lock().unwrap();
+                    if *side == 0 {
+                        match first.step(meta.now, meta.input) {
+                            Decision::Continue { output, duration } => {
+                                return Decision::Continue {
+                                    output: Err(output),
+                                    duration,
+                                };
+                            }
+                            // The left side is done: the right side supplies this
+                            // same step's decision. Its own counters start at attempt
+                            // 1, as a freshly extracted step does in Effect 4.
+                            Decision::Done { .. } => *side = 1,
+                        }
                     }
-                    // The left side is done: the right side supplies this
-                    // same step's decision. Its own counters start at attempt
-                    // 1, as a freshly extracted step does in Effect 4.
-                    Decision::Done { .. } => *side = 1,
-                }
-            }
-            other
-                .step(meta.now, meta.input)
-                .map_output(|output| Ok(output))
+                    other
+                        .step(meta.now, meta.input)
+                        .map_output(|output| Ok(output))
+                });
+            step
         })
     }
 
@@ -804,7 +872,7 @@ impl<In: Send + Sync + 'static, A: Send + 'static> Schedule<In, A> {
     /// Scale every delay by a factor in `[0.8, 1.2)` drawn from `rng`, the
     /// Effect 4's `jittered` band (`Schedule.test.ts:476`).
     pub fn jitter(self, rng: Random) -> Self {
-        Schedule::from_step(move |meta| match self.step(meta.now, meta.input) {
+        self.wrap(move |inner, meta| match inner.step(meta.now, meta.input) {
             Decision::Continue { output, duration } => {
                 let factor = 0.8 + 0.4 * rng.next_unit();
                 let millis = (duration.as_millis() as f64 * factor) as u64;
@@ -819,9 +887,9 @@ impl<In: Send + Sync + 'static, A: Send + 'static> Schedule<In, A> {
 
     /// Continue only while `pred` holds (e.g. `error.retryable`).
     pub fn given(self, pred: impl Fn(&In) -> bool + Send + Sync + 'static) -> Self {
-        Schedule::from_step(move |meta| {
+        self.wrap(move |inner, meta| {
             if pred(meta.input) {
-                self.step(meta.now, meta.input)
+                inner.step(meta.now, meta.input)
             } else {
                 Decision::Done { output: None }
             }
@@ -830,33 +898,37 @@ impl<In: Send + Sync + 'static, A: Send + 'static> Schedule<In, A> {
 
     /// Continue while every member continues; wait the longer delay.
     pub fn max<B: Send + 'static>(self, second: Schedule<In, B>) -> Schedule<In, (A, B)> {
-        Schedule::from_step(move |meta| {
-            match (
-                self.step(meta.now, meta.input),
-                second.step(meta.now, meta.input),
-            ) {
-                (
-                    Decision::Continue {
-                        output: a,
-                        duration: da,
-                    },
-                    Decision::Continue {
-                        output: b,
-                        duration: db,
-                    },
-                ) => {
-                    let longer = if da.as_millis() >= db.as_millis() {
-                        da
-                    } else {
-                        db
-                    };
-                    Decision::Continue {
-                        output: (a, b),
-                        duration: longer,
+        Schedule::from_factory(move || {
+            let (first, second) = (self.fresh(), second.fresh());
+            let step: StepFn<In, (A, B)> = Arc::new(move |meta: &Meta<'_, In>| {
+                match (
+                    first.step(meta.now, meta.input),
+                    second.step(meta.now, meta.input),
+                ) {
+                    (
+                        Decision::Continue {
+                            output: a,
+                            duration: da,
+                        },
+                        Decision::Continue {
+                            output: b,
+                            duration: db,
+                        },
+                    ) => {
+                        let longer = if da.as_millis() >= db.as_millis() {
+                            da
+                        } else {
+                            db
+                        };
+                        Decision::Continue {
+                            output: (a, b),
+                            duration: longer,
+                        }
                     }
+                    _ => Decision::Done { output: None },
                 }
-                _ => Decision::Done { output: None },
-            }
+            });
+            step
         })
     }
 
@@ -866,26 +938,30 @@ impl<In: Send + Sync + 'static, A: Send + 'static> Schedule<In, A> {
         self,
         second: Schedule<In, B>,
     ) -> Schedule<In, (Option<A>, Option<B>)> {
-        Schedule::from_step(move |meta| {
-            let a = self.step(meta.now, meta.input);
-            let b = second.step(meta.now, meta.input);
-            let (da, db) = (a.duration(), b.duration());
-            match (da, db) {
-                (None, None) => Decision::Done { output: None },
-                _ => {
-                    let mut millis = u64::MAX;
-                    if let Some(d) = da {
-                        millis = millis.min(d.as_millis());
-                    }
-                    if let Some(d) = db {
-                        millis = millis.min(d.as_millis());
-                    }
-                    Decision::Continue {
-                        output: (a.into_output(), b.into_output()),
-                        duration: Duration::from_millis(millis),
+        Schedule::from_factory(move || {
+            let (first, second) = (self.fresh(), second.fresh());
+            let step: StepFn<In, (Option<A>, Option<B>)> = Arc::new(move |meta: &Meta<'_, In>| {
+                let a = first.step(meta.now, meta.input);
+                let b = second.step(meta.now, meta.input);
+                let (da, db) = (a.duration(), b.duration());
+                match (da, db) {
+                    (None, None) => Decision::Done { output: None },
+                    _ => {
+                        let mut millis = u64::MAX;
+                        if let Some(d) = da {
+                            millis = millis.min(d.as_millis());
+                        }
+                        if let Some(d) = db {
+                            millis = millis.min(d.as_millis());
+                        }
+                        Decision::Continue {
+                            output: (a.into_output(), b.into_output()),
+                            duration: Duration::from_millis(millis),
+                        }
                     }
                 }
-            }
+            });
+            step
         })
     }
 }
@@ -1031,12 +1107,9 @@ impl<In: Send + Sync + 'static, E: Send + 'static> LoopOptions<In, E> {
     /// Effect 4 treats a missing schedule as "repeat forever, no delay".
     fn base(&self) -> Schedule<In, ()> {
         match &self.schedule {
-            // `#[derive(Clone)]` would demand `In: Clone`; the derived clone
-            // shares the counters and step, like Effect 4's schedule object.
-            Some(schedule) => Schedule {
-                counters: Arc::clone(&schedule.counters),
-                step: Arc::clone(&schedule.step),
-            },
+            // `#[derive(Clone)]` would demand `In: Clone`. The run steps a
+            // fresh copy (`to_step`), so sharing the value here is safe.
+            Some(schedule) => schedule.share(),
             None => Schedule::spaced(Duration::ZERO).ignore_output(),
         }
     }
@@ -1120,17 +1193,18 @@ where
     fn run_erased(self: Box<Self>, scope: &Services) -> Result<A, Cause<E>> {
         let schedule = self.options.base();
         let mut stepper = schedule.to_step();
-        let origin = std::time::Instant::now();
+        let clock = crate::effect::ambient_clock(scope);
+        let origin = clock.monotonic_millis();
         let mut attempt = 0u64;
         loop {
             let value = (self.make)().run_sync_with(scope)?;
             if self.options.stop_after(&value, attempt, scope)? {
                 return Ok(value);
             }
-            match stepper.step(elapsed_millis(origin), &value) {
+            match stepper.step(elapsed_millis(clock.as_ref(), origin), &value) {
                 Decision::Done { .. } => return Ok(value),
                 Decision::Continue { duration, .. } => {
-                    std::thread::sleep(std::time::Duration::from_millis(duration.as_millis()));
+                    crate::effect::sleep_on_ambient_clock(scope, duration)?;
                     attempt += 1;
                 }
             }
@@ -1160,7 +1234,8 @@ where
     fn run_erased(self: Box<Self>, scope: &Services) -> Result<A, Cause<E>> {
         let schedule = self.options.base();
         let mut stepper = schedule.to_step();
-        let origin = std::time::Instant::now();
+        let clock = crate::effect::ambient_clock(scope);
+        let origin = clock.monotonic_millis();
         let mut attempt = 0u64;
         loop {
             let cause = match (self.make)().run_sync_with(scope) {
@@ -1173,7 +1248,7 @@ where
                     if self.options.stop_after(error, attempt, scope)? {
                         RetryStep::Stop
                     } else {
-                        match stepper.step(elapsed_millis(origin), error) {
+                        match stepper.step(elapsed_millis(clock.as_ref(), origin), error) {
                             Decision::Done { .. } => RetryStep::Stop,
                             Decision::Continue { duration, .. } => RetryStep::Retry(duration),
                         }
@@ -1183,7 +1258,7 @@ where
             match step {
                 RetryStep::Stop => return Err(cause),
                 RetryStep::Retry(delay) => {
-                    std::thread::sleep(std::time::Duration::from_millis(delay.as_millis()));
+                    crate::effect::sleep_on_ambient_clock(scope, delay)?;
                     attempt += 1;
                 }
             }
@@ -1207,20 +1282,21 @@ where
 {
     fn run_erased(self: Box<Self>, scope: &Services) -> Result<A, Cause<E>> {
         let mut stepper = self.policy.to_step();
-        let origin = std::time::Instant::now();
+        let clock = crate::effect::ambient_clock(scope);
+        let origin = clock.monotonic_millis();
         loop {
             let effect = (self.make)();
             match effect.run_sync_with(scope) {
                 Ok(a) => return Ok(a),
                 Err(cause) => match only_fail(&cause) {
-                    Some(input) => match stepper.step(elapsed_millis(origin), input) {
-                        Decision::Done { .. } => return Err(cause),
-                        Decision::Continue { duration, .. } => {
-                            std::thread::sleep(std::time::Duration::from_millis(
-                                duration.as_millis(),
-                            ));
+                    Some(input) => {
+                        match stepper.step(elapsed_millis(clock.as_ref(), origin), input) {
+                            Decision::Done { .. } => return Err(cause),
+                            Decision::Continue { duration, .. } => {
+                                crate::effect::sleep_on_ambient_clock(scope, duration)?;
+                            }
                         }
-                    },
+                    }
                     None => return Err(cause),
                 },
             }
@@ -1244,23 +1320,25 @@ where
 {
     fn run_erased(self: Box<Self>, scope: &Services) -> Result<A, Cause<E>> {
         let mut stepper = self.policy.to_step();
-        let origin = std::time::Instant::now();
+        let clock = crate::effect::ambient_clock(scope);
+        let origin = clock.monotonic_millis();
         loop {
             let effect = (self.make)();
             let a = effect.run_sync_with(scope)?;
-            match stepper.step(elapsed_millis(origin), &a) {
+            match stepper.step(elapsed_millis(clock.as_ref(), origin), &a) {
                 Decision::Done { .. } => return Ok(a),
                 Decision::Continue { duration, .. } => {
-                    std::thread::sleep(std::time::Duration::from_millis(duration.as_millis()));
+                    crate::effect::sleep_on_ambient_clock(scope, duration)?;
                 }
             }
         }
     }
 }
 
-/// Milliseconds since `origin`, the `now` a driver hands its step.
-fn elapsed_millis(origin: std::time::Instant) -> f64 {
-    origin.elapsed().as_secs_f64() * 1000.0
+/// Milliseconds since `origin` on the run's clock, the `now` a driver hands
+/// its step.
+fn elapsed_millis(clock: &dyn crate::ClockImpl, origin: u64) -> f64 {
+    clock.monotonic_millis().saturating_sub(origin) as f64
 }
 
 /// The typed error if the cause is exactly one `Fail`; `None` for defects,
