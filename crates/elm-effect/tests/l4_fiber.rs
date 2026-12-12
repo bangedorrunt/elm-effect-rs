@@ -2536,8 +2536,10 @@ fn a_masked_region_defers_a_pending_interrupt_until_it_completes() {
         "a masked region must outlive the interrupt that lands inside it"
     );
 
-    resume.complete(());
+    // Record before releasing the region: once `resume` completes, the
+    // fiber's thread can push its own event before this thread runs again.
     events.lock().unwrap().push("resumed");
+    resume.complete(());
 
     let exit = target.join();
     assert_eq!(
