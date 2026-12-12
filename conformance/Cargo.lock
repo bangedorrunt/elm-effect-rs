@@ -378,6 +378,7 @@ name = "elm-effect-conformance"
 version = "0.4.4"
 dependencies = [
  "elm-effect-journal",
+ "elm-effect-xstate",
  "serde",
  "serde_json",
  "spock_trace",
@@ -386,10 +387,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "elm-effect-elm"
+version = "0.4.4"
+dependencies = [
+ "elm-effect",
+ "elm-effect-journal",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "elm-effect-journal"
 version = "0.4.4"
 dependencies = [
  "elm-effect",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+]
+
+[[package]]
+name = "elm-effect-xstate"
+version = "0.4.4"
+dependencies = [
+ "elm-effect",
+ "elm-effect-elm",
+ "elm-effect-journal",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

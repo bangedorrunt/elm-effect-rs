@@ -17,7 +17,7 @@ commit = "801fd71bb79cdd2d09e9c3dc62804c99546c8841"
 version = "xstate@6.0.0-beta.12"
 checked = "2026-12-12"
 watch = ["packages/core/src"]
-evidence = ["scripts/xstate-differential", "crates/elm-effect-xstate/tests/conformance_test.rs"]
+evidence = ["conformance/tests/xstate_differential.rs", "conformance/xstate/oracle.mjs", "scripts/xstate-differential", "crates/elm-effect-xstate/tests/conformance_test.rs"]
 
 [effect]
 repo = "https://github.com/Effect-TS/effect"

@@ -46,3 +46,47 @@ exploring past it; `tear test conformance/Cargo.toml --masks run` turns them
 back into failures. Fixing one means: change the kernel, delete its mask, and
 drop its branch from the `ours` model (or the model itself once it equals
 `upstream`).
+
+## XState v6 (elm-effect-xstate `DynamicMachine`)
+
+Upstream: `statelyai/xstate` `packages/core`, version 6.0.0-beta.12 at the
+commit pinned in `docs/parity/upstream.toml`. The older fixture differential
+(`scripts/xstate-differential`) still runs the hand-written fixtures against
+the npm 6.0.0-beta.1 build.
+
+Evidence:
+
+- `conformance/tests/xstate_differential.rs`: tear-pbt generates statecharts
+  (compound and parallel nesting, final states, shallow and deep history,
+  guarded, reentering and targetless transitions, bounded `always`) with an
+  event sequence. Our engine and upstream (`conformance/xstate/oracle.mjs`,
+  run on the pinned source) must agree on active leaves, `done`, context and
+  the action trace. About 97% of generated runs agree outright; the rest
+  differ only by a known difference below.
+- The oracle enqueues plain actions with `enq`, so they run in effect order.
+  With that, upstream's order is exit, transition actions, entry, the same as
+  our law L1. The trace differences `scripts/xstate-differential` reports
+  come from its harness recording actions while transitions are selected,
+  not from XState. It also drops `reenter`.
+
+### Fixed
+
+| Id | Case | Was | Now |
+|---|---|---|---|
+| X4 | A transition from outside a parallel state that targets a state inside one region | Only the target's region was entered; sibling regions were missing from the configuration | Every region is entered, in document order (fixtures `entering_a_region_from_outside_enters_every_region`, `entering_a_later_region_from_outside_enters_the_earlier_ones_first`) |
+
+### Divergences
+
+| Id | Case | Upstream (6.0.0-beta.12) | Ours | Status |
+|---|---|---|---|---|
+| X1 | A transition that leaves its parallel region (sibling region, the parallel state, or above) | Domain is the nearest compound ancestor; exits and re-enters the parallel state; conflicts are resolved by comparing exit sets | Domain is the parallel state; transitions from different regions never conflict | Upstream changed since beta.1: fixture `cross_region_transition_keeps_the_source_region` (cites beta.1) now disagrees. Needs a decision |
+| X2 | A parallel state targets one of its own regions without `reenter` | The region stays as it is | The region is exited and re-entered | Needs a decision |
+| X3 | The initial top-level state is compound or parallel and completes | The machine keeps running (only a top-level final state or the root ends it) | The machine reports `done`, runs exits, yet keeps its configuration and handles later events | Likely bug (`root_done` treats the initial state as the declared root); needs a decision because builder machines rely on it |
+| X5 | A reentering transition whose targets stay inside its source, the source being a region | Only the source subtree is exited and re-entered | Sibling regions are exited and re-entered too | Needs a decision |
+| X6 | Transition selection under a parallel state | One transition per active leaf, then conflicts by exit set; an ancestor's transition still fires for a region with none | An ancestor's transition is dropped whenever a descendant takes one | Needs a decision |
+| X8 | Transitions declared on a final state | `always` (and some event) transitions on a final state are taken | Never taken | Needs a decision |
+
+X1, X2, X5 and X6 are one design question: whether to port upstream's
+`getTransitionDomain` and exit-set conflict rules. X3 and X8 are separate.
+Each has a matching branch in `known` in the differential;
+`XSTATE_KNOWN=fail` makes them fail again.

@@ -7,9 +7,9 @@ name: conformance
 on:
   push:
     branches: [main]
-    paths: ["conformance/**", "spec/**", "crates/elm-effect-journal/**", "docs/parity/upstream.toml", ".github/workflows/conformance.yml"]
+    paths: ["conformance/**", "spec/**", "crates/elm-effect-journal/**", "crates/elm-effect-xstate/**", "docs/parity/upstream.toml", ".github/workflows/conformance.yml"]
   pull_request:
-    paths: ["conformance/**", "spec/**", "crates/elm-effect-journal/**", "docs/parity/upstream.toml", ".github/workflows/conformance.yml"]
+    paths: ["conformance/**", "spec/**", "crates/elm-effect-journal/**", "crates/elm-effect-xstate/**", "docs/parity/upstream.toml", ".github/workflows/conformance.yml"]
   schedule:
     - cron: "0 20 * * 0"
   workflow_dispatch:
@@ -18,6 +18,7 @@ env:
   CARGO_TERM_COLOR: always
   TEAR_REV: e8c9fd336f85c892714818a180f191b2e4f6d444
   SPOCK_VERSION: 0.16.0
+  XSTATE_COMMIT: 801fd71bb79cdd2d09e9c3dc62804c99546c8841
 
 jobs:
   models:
@@ -34,10 +35,20 @@ jobs:
           cargo install --locked --git https://github.com/anomalyco/tear --rev "$TEAR_REV" tear-cli
           cargo install --locked spock-cli --version "$SPOCK_VERSION"
 
+      - uses: oven-sh/setup-bun@v2
+
+      - name: XState source at the pinned commit
+        run: |
+          git init -q "$RUNNER_TEMP/xstate"
+          git -C "$RUNNER_TEMP/xstate" fetch -q --depth 1 https://github.com/statelyai/xstate "$XSTATE_COMMIT"
+          git -C "$RUNNER_TEMP/xstate" checkout -q FETCH_HEAD
+          echo "XSTATE_MODULE=$RUNNER_TEMP/xstate/packages/core/src/index.ts" >> "$GITHUB_ENV"
+          echo "XSTATE_RUNNER=bun" >> "$GITHUB_ENV"
+
       - name: Spock (model check + proofs)
         run: spock check spec/
 
-      - name: Trace checks (Rust runs against the Spock model)
+      - name: Spock trace checks and the XState differential
         run: cargo test --manifest-path conformance/Cargo.toml
 
       - name: Tear model tests

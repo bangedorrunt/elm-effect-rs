@@ -26,3 +26,11 @@ above, then move the pin.
 A known divergence is masked by name in the Tear model so runs keep going past
 it. `tear test conformance/Cargo.toml --masks run` turns the masks back into
 failures.
+
+The XState differential needs the pinned XState source and bun:
+
+```bash
+git clone https://github.com/statelyai/xstate /tmp/xstate   # check out the pin
+XSTATE_MODULE=/tmp/xstate/packages/core/src/index.ts XSTATE_RUNNER=bun \
+  cargo test --manifest-path conformance/Cargo.toml --test xstate_differential
+```
