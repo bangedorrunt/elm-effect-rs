@@ -49,7 +49,7 @@ jobs:
         run: spock check spec/
 
       - name: Spock trace checks and the XState differential
-        run: cargo test --manifest-path conformance/Cargo.toml
+        run: cargo test --release --manifest-path conformance/Cargo.toml
 
       - name: Tear model tests
         run: tear test conformance/Cargo.toml --runs 1000
