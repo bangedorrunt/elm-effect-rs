@@ -275,6 +275,10 @@ struct Store {
     entries: Vec<Stored>,
     /// Last accepted seq per `(producer_id, epoch)`.
     last_seq: BTreeMap<(String, u64), u64>,
+    /// Offset of that last accepted seq. A retry whose record compaction
+    /// dropped is still a duplicate (PROTOCOL.md §5.2.1, `seq <= lastSeq`),
+    /// and this is the offset it answers with: the record itself is gone.
+    last_offset: BTreeMap<(String, u64), u64>,
     /// Newest epoch accepted per producer. Lower epochs are fenced.
     max_epoch: BTreeMap<String, u64>,
     /// Offset and accepted payload per accepted triple. The payload lets a
@@ -402,10 +406,23 @@ impl Store {
             // Idempotent replay: same triple and same bytes, replies the offset.
             return Ok(Admit::Duplicate(*recorded_offset));
         }
+        let last = self.last_seq.get(&(id.clone(), epoch)).copied();
+        // The triple was accepted, but compaction dropped its record. The
+        // protocol still answers a duplicate for any `seq <= lastSeq`; a
+        // closed stream does so only for the append that closed it.
+        if last.is_some_and(|l| seq <= l)
+            && (!self.closed || self.closed_by.as_ref() == Some(&triple))
+        {
+            let offset = self
+                .last_offset
+                .get(&(id, epoch))
+                .copied()
+                .unwrap_or_else(|| self.next.saturating_sub(1));
+            return Ok(Admit::Duplicate(offset));
+        }
         if self.closed {
             return Err(AppendError::Closed);
         }
-        let last = self.last_seq.get(&(id.clone(), epoch)).copied();
         let expected = last.map_or(0, |l| l + 1);
         if seq != expected {
             return Err(AppendError::SeqGap { got: seq, last });
@@ -433,6 +450,7 @@ impl Store {
         } = accepted;
         self.next = self.next.max(offset + 1);
         self.last_seq.insert((id.clone(), epoch), seq);
+        self.last_offset.insert((id.clone(), epoch), offset);
         self.max_epoch
             .entry(id.clone())
             .and_modify(|current| *current = (*current).max(epoch))
@@ -451,6 +469,9 @@ impl Store {
     fn restore_entry(&mut self, envelope: &str, offset: u64) -> Result<(), AppendError> {
         let (id, epoch, seq, message) = parse(envelope)?;
         self.next = self.next.max(offset + 1);
+        if self.last_seq.get(&(id.clone(), epoch)) == Some(&seq) {
+            self.last_offset.insert((id.clone(), epoch), offset);
+        }
         self.offsets
             .insert((id, epoch, seq), (offset, message.clone()));
         self.entries.push(Stored {
@@ -474,16 +495,13 @@ impl Store {
     /// commit: the caller wrote nothing until this returns, so a closed
     /// state can never exist without its final record (or vice versa).
     fn append_and_close(&mut self, envelope: &str) -> Result<u64, AppendError> {
-        let (id, epoch, seq, _) = parse(envelope)?;
         let next = self.next;
         let offset = match self.admit(envelope, next)? {
-            Admit::Duplicate(offset) => {
-                // The final record was already accepted: close on it, and let
-                // a retry of this same triple dedupe instead of hitting the
-                // closed wall.
-                self.mark_closed(Some((id, epoch, seq)));
-                offset
-            }
+            // The triple was already accepted, so this is a retry: answer the
+            // duplicate and change nothing. On an open stream that means the
+            // stream stays open, as the reference server does (a duplicate
+            // returns before the close is applied).
+            Admit::Duplicate(offset) => offset,
             Admit::Fresh(accepted) => {
                 let offset = accepted.offset;
                 let by = (accepted.id.clone(), accepted.epoch, accepted.seq);
@@ -509,6 +527,11 @@ impl Store {
             .iter()
             .map(|(id, epoch)| serde_json::json!([id, epoch]))
             .collect();
+        let last_offset: Vec<_> = self
+            .last_offset
+            .iter()
+            .map(|((id, epoch), offset)| serde_json::json!([id, epoch, offset]))
+            .collect();
         let closed_by = self
             .closed_by
             .as_ref()
@@ -517,6 +540,7 @@ impl Store {
             "next": self.next,
             "last_seq": last_seq,
             "max_epoch": max_epoch,
+            "last_offset": last_offset,
             "closed": self.closed,
             "closed_by": closed_by,
         })
@@ -532,6 +556,22 @@ impl Store {
         for item in value["max_epoch"].as_array()? {
             self.max_epoch
                 .insert(item[0].as_str()?.to_string(), item[1].as_u64()?);
+        }
+        // Checkpoints written before `last_offset` existed lack it. For those
+        // a compacted duplicate answers the newest offset the checkpoint
+        // covers, which is at or after the dropped record.
+        if let Some(items) = value["last_offset"].as_array() {
+            for item in items {
+                self.last_offset.insert(
+                    (item[0].as_str()?.to_string(), item[1].as_u64()?),
+                    item[2].as_u64()?,
+                );
+            }
+        } else {
+            let newest = self.next.saturating_sub(1);
+            for key in self.last_seq.keys() {
+                self.last_offset.insert(key.clone(), newest);
+            }
         }
         self.closed = value["closed"].as_bool().unwrap_or(false);
         // A present-but-malformed `closed_by` fails the open rather than
@@ -657,8 +697,7 @@ impl Store {
         let before_len = self.entries.len();
         self.entries.retain(|e| e.offset >= limit);
         // Dedupe entries for dropped records go too. A retry of one of them
-        // now fails the seq check instead of replaying, which is the right
-        // outcome: a producer never retries past its own snapshot.
+        // still dedupes through `last_seq`, without the byte comparison.
         self.offsets.retain(|_, (offset, _)| *offset >= limit);
         before_len - self.entries.len()
     }
@@ -899,21 +938,12 @@ impl DurableLog for FileLog {
 
     fn append_json_and_close(&self, envelope: &str) -> Result<Offset, AppendError> {
         let mut store = self.store.lock().expect("journal lock poisoned");
-        let (id, epoch, seq, _) = parse(envelope)?;
         let next = store.next;
         let offset = match store.admit(envelope, next)? {
-            // The final record already exists: close on it. A bare close
-            // marker is the durable half; the triple stays the stream's
-            // closing identity so a retry still dedupes.
-            Admit::Duplicate(offset) => {
-                if !store.closed {
-                    append_line(
-                        &self.path,
-                        &serde_json::json!({ "closed": true }).to_string(),
-                    )?;
-                }
-                offset
-            }
+            // The triple was already accepted, so this is a retry: answer the
+            // duplicate and write nothing. An open stream stays open, as the
+            // reference server returns the duplicate before applying a close.
+            Admit::Duplicate(offset) => offset,
             Admit::Fresh(accepted) => {
                 let offset = accepted.offset;
                 let by = (accepted.id.clone(), accepted.epoch, accepted.seq);
@@ -921,10 +951,10 @@ impl DurableLog for FileLog {
                 // pair is atomic on reopen.
                 append_line(&self.path, &sealed_line(offset, envelope, &by))?;
                 store.apply(accepted);
+                store.mark_closed(Some(by));
                 offset
             }
         };
-        store.mark_closed(Some((id, epoch, seq)));
         Ok(Offset::At(mint(offset)))
     }
 

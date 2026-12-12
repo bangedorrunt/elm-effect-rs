@@ -5,10 +5,10 @@
 // `append` and `validateProducer`). Pin: docs/parity/upstream.toml.
 //
 // `UPSTREAM = true` is the protocol. `UPSTREAM = false` is this repo's
-// DurableLog (crates/elm-effect-journal/src/durable_log.rs), with its five
-// documented divergences (D1, D2, D4, D5, D6 in docs/parity/conformance.md).
-// Both satisfy the same safety invariants; they differ only in which reply a
-// rejected append gets and in D5's close. Rust runs are trace-checked against
+// DurableLog (crates/elm-effect-journal/src/durable_log.rs), with its three
+// documented divergences (D2, D4, D6 in docs/parity/conformance.md; D1 and
+// D5 are fixed). Both satisfy the same safety invariants; they differ only
+// in which reply a rejected append gets. Rust runs are trace-checked against
 // the `ours` model by conformance/tests/durable_producer_trace.rs.
 
 type Producer;
@@ -104,10 +104,9 @@ impl State {
         } else if e > st.epoch || (e < st.epoch && !FENCE) {
             if s == 0 { Fresh } else if UPSTREAM { BadEpochSeq } else { Gap }
         } else if s <= st.last {
-            if UPSTREAM {
+            // A compacted record still dedupes; only a kept one is compared.
+            if UPSTREAM || !self.retained(p, e, s) {
                 Duplicate
-            } else if !self.retained(p, e, s) {
-                Gap // D1
             } else if self.seen_with(p, e, s, b) {
                 Duplicate
             } else {
@@ -129,10 +128,10 @@ impl State {
             Stale // D4
         } else if self.retained(p, e, s) && !self.seen_with(p, e, s, b) {
             Mismatch // D6
-        } else if closer && self.retained(p, e, s) {
+        } else if closer {
             Duplicate
         } else {
-            Closed // D1: a compacted closer replays as Closed
+            Closed
         }
     }
 
@@ -178,14 +177,6 @@ impl State {
                 let n = self.accept(p, e, s, b);
                 Self {
                     ..n,
-                    closed: true,
-                    closed_by: Some((p, e, s)),
-                }
-            } else if r == Duplicate && !UPSTREAM {
-                // D5: ours closes on a duplicate final append.
-                Self {
-                    ..self,
-                    reply: r,
                     closed: true,
                     closed_by: Some((p, e, s)),
                 }

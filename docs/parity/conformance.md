@@ -29,14 +29,25 @@ Evidence:
   and `FileLog` are trace-checked against `ours`; the ignored test shows the
   first place a run leaves `upstream`.
 
+### Fixed
+
+| Id | Case | Was | Now |
+|---|---|---|---|
+| D1 | Retry of an accepted triple whose record compaction dropped | `SeqGap`; `Closed` when it was the closing append | Duplicate, as the protocol says for any `seq <= lastSeq`. The record is gone, so the reply carries the producer's newest offset in that epoch, which is never before it (the protocol's 204 carries none). Checkpoints keep that offset per producer and epoch |
+| D5 | Append-and-close whose triple is already accepted, stream open | Answered the original offset and closed the stream | Answers the original offset and leaves the stream open, as the reference server returns the duplicate before applying the close |
+
+Tests: `crates/elm-effect-journal/tests/file_log.rs`
+(`compaction_rewrites_the_file_and_keeps_offsets`,
+`a_compacted_closing_append_still_dedupes_after_reopen`,
+`a_duplicate_append_and_close_leaves_an_open_stream_open`); the Tear model
+no longer masks either, and the Spock `ours` model dropped both branches.
+
 ### Divergences
 
 | Id | Case | Protocol / reference server | Ours | Status |
 |---|---|---|---|---|
-| D1 | Retry of an accepted triple whose record compaction dropped | 204 duplicate (any `seq <= lastSeq`) | `SeqGap`; `Closed` when it was the closing append | Deliberate (comment in `compact_to`); needs a decision |
 | D2 | New epoch with `seq != 0` | 400 Bad Request | `SeqGap` (409 class) | Error class differs |
 | D4 | Stale-epoch append to a closed stream | 409 `Stream-Closed` (closed is checked first) | `StaleEpoch` (403) | Check order differs |
-| D5 | Append-and-close whose triple is already accepted, stream open | 204, stream stays open | 200 with the original offset, stream closes | Behaviour differs; needs a decision |
 | D6 | Replayed triple with other bytes on a closed stream | 409 `Stream-Closed` | `PayloadMismatch` | Check order differs |
 | — | Same triple, other bytes, open stream | 204 (bodies are not compared) | `PayloadMismatch` | Stricter on purpose |
 | — | Appends without producer headers | Allowed | `PartialIdentity` | Scope: the log only takes producer envelopes |

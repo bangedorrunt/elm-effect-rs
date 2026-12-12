@@ -345,16 +345,6 @@ fn known(expect: &Expect, reply: &Reply) -> Option<&'static str> {
         (Expect::Closed, Reply::Err { error }) if error == "stale_epoch" => {
             Some("ds-closed-checked-after-epoch")
         }
-        // D1: retrying an accepted triple whose record retention dropped is
-        // answered as a sequence gap; the protocol says any seq <= lastSeq in
-        // the current epoch is a 204 duplicate (compaction drops the dedupe
-        // entry with the record, durable_log.rs `compact_to`). On a closed
-        // stream the same retry of the closing append answers `closed`.
-        (Expect::Duplicate { .. } | Expect::DuplicateOrMismatch, Reply::Err { error })
-            if error == "seq_gap" || error == "closed" =>
-        {
-            Some("ds-duplicate-after-compaction-is-gap")
-        }
         // D6: a replayed triple with different bytes on a closed stream is
         // refused as a payload mismatch before the closed check (the
         // reference server answers 409 Stream-Closed). Both are refusals.
@@ -519,25 +509,23 @@ impl Test for DurableLogTest {
         if let Some(name) = known(&expect, &got) {
             return Err(Failure::known_bug(name).with_issue("docs/parity/conformance.md"));
         }
-        // D5: an append-and-close whose triple is a duplicate on an open
-        // stream. The reference server answers 204 and leaves the stream
-        // open (store.ts returns before the close); our kernels close it.
-        if matches!(action, Action::AppendClose { .. })
-            && matches!(expect, Expect::Duplicate { .. })
-            && !w.state.closed
-            && matches!(got, Reply::Ok { .. })
-        {
-            return Err(Failure::known_bug("ds-duplicate-append-close-closes")
-                .with_issue("docs/parity/conformance.md"));
-        }
-
         let ok = match (&expect, &got) {
             (Expect::Any, _) => true,
             (Expect::Fresh { after }, Reply::Ok { offset }) => {
                 after.as_deref().is_none_or(|t| t < offset.as_str())
             }
+            // A kept record answers its own offset. Once compaction dropped
+            // it, the kernel answers the producer's newest offset, which is
+            // never before it (the protocol's 204 carries no offset at all).
             (Expect::Duplicate { offset: want }, Reply::Ok { offset }) => {
-                want.as_ref().is_none_or(|w| w == offset)
+                want.as_ref().is_none_or(|want| {
+                    let kept = w.snapshot("mem").is_some_and(|mem| {
+                        mem["records"]
+                            .as_array()
+                            .is_some_and(|rs| rs.iter().any(|r| r[0] == json!(want)))
+                    });
+                    if kept { want == offset } else { want <= offset }
+                })
             }
             (Expect::DuplicateOrMismatch, Reply::Ok { .. }) => true,
             (Expect::DuplicateOrMismatch, Reply::Err { error }) => error == "payload_mismatch",
@@ -582,7 +570,8 @@ impl Test for DurableLogTest {
                     if matches!(expect, Expect::Fresh { .. }) {
                         w.state.accept(p, *epoch, *seq, *body, offset);
                     }
-                    if matches!(expect, Expect::Fresh { .. }) || w.state.closed {
+                    // A duplicate changes nothing: an open stream stays open.
+                    if matches!(expect, Expect::Fresh { .. }) {
                         w.state.closed = true;
                         w.state.closed_by = Some((p.clone(), *epoch, *seq));
                     }

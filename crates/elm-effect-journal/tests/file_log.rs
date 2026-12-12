@@ -159,13 +159,69 @@ fn compaction_rewrites_the_file_and_keeps_offsets() {
         "checkpoint line plus the kept record"
     );
     // The checkpoint keeps the sequence history, so the next seq is accepted
-    // and an old seq is still refused after the records behind it are gone.
+    // and a retry of an old seq is still a duplicate after its record is
+    // gone (PROTOCOL.md §5.2.1: any `seq <= lastSeq`). It answers the
+    // producer's newest offset, since its own record was compacted away.
     assert_eq!(
         log.append_json(&envelope("p", 0, 1, "5")),
-        Err(AppendError::SeqGap {
-            got: 1,
-            last: Some(2)
-        })
+        Ok(keep_from.clone())
+    );
+    assert_eq!(
+        log.read_from(&Offset::Start).unwrap().len(),
+        1,
+        "nothing appended"
     );
     assert!(log.append_json(&envelope("p", 0, 3, "4")).is_ok());
+}
+
+/// PROTOCOL.md §5.2.1 and §5.3: a retry of the closing append is a duplicate
+/// even after compaction dropped its record and the log was reopened.
+#[test]
+fn a_compacted_closing_append_still_dedupes_after_reopen() {
+    let scratch = Scratch::new("compact-close");
+    let closed_at;
+    {
+        let log = FileLog::open(&scratch.0).unwrap();
+        log.append_json(&envelope("p", 0, 0, "1")).unwrap();
+        closed_at = log
+            .append_json_and_close(&envelope("p", 0, 1, "2"))
+            .unwrap();
+        let Offset::At(raw) = &closed_at else {
+            panic!("minted offset")
+        };
+        let past = Offset::At(format!("{:020}", raw.parse::<u64>().unwrap() + 1));
+        // Nothing is minted past the closing append, so compact before it.
+        assert!(log.compact_before(&past).is_err());
+        assert_eq!(log.compact_before(&closed_at).unwrap(), 1);
+    }
+    let log = FileLog::open(&scratch.0).unwrap();
+    assert!(log.is_closed());
+    assert_eq!(
+        log.append_json_and_close(&envelope("p", 0, 1, "2")),
+        Ok(closed_at),
+        "the closing triple dedupes"
+    );
+    assert_eq!(
+        log.append_json(&envelope("p", 0, 0, "1")),
+        Err(AppendError::Closed),
+        "an earlier triple on a closed stream is refused"
+    );
+}
+
+/// PROTOCOL.md §5.2.1: an append-and-close whose triple the log already
+/// accepted is a duplicate. The reference server answers 204 before it
+/// applies the close, so the stream stays open.
+#[test]
+fn a_duplicate_append_and_close_leaves_an_open_stream_open() {
+    let scratch = Scratch::new("dup-close");
+    let log = FileLog::open(&scratch.0).unwrap();
+    let first = log.append_json(&envelope("p", 0, 0, "1")).unwrap();
+    assert_eq!(
+        log.append_json_and_close(&envelope("p", 0, 0, "1")),
+        Ok(first)
+    );
+    assert!(!log.is_closed(), "a duplicate does not close the stream");
+    assert!(log.append_json(&envelope("p", 0, 1, "2")).is_ok());
+    drop(log);
+    assert!(!FileLog::open(&scratch.0).unwrap().is_closed());
 }
