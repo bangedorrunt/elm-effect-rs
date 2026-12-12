@@ -138,3 +138,11 @@ fn modify_some_returns_a_result_while_applying_matching_transitions() {
     assert_eq!(result2, "closed");
     assert_eq!(cell.get(), "Closed");
 }
+
+/// `Ref.setAndGet`: stores the value and returns it.
+#[test]
+fn set_and_get_returns_the_new_value() {
+    let cell = elm_effect::Ref::new(1);
+    assert_eq!(cell.set_and_get(5), 5);
+    assert_eq!(cell.get(), 5);
+}

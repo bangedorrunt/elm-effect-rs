@@ -2,8 +2,8 @@
 //! `Schedule` (upstream source) on generated schedules and clocks.
 //!
 //! tear-pbt generates a schedule term (`recurs`, `spaced`, `exponential`,
-//! `fixed`, `windowed`, `during`, `duration`, `once`, and `upTo`, `max`,
-//! `min`, `concat` over them) and the timestamps of successive steps. Both
+//! `fibonacci`, `fixed`, `windowed`, `during`, `duration`, `once`, `forever`, and
+//! `upTo`, `max`, `min`, `concat` over them) and the timestamps of successive steps. Both
 //! sides step it; each step's delay in milliseconds, or the step at which the
 //! schedule completes, must agree.
 //!
@@ -25,6 +25,8 @@ enum Term {
     Recurs(u64),
     Spaced(u64),
     Exponential(u64),
+    Fibonacci(u64),
+    Forever,
     Fixed(u64),
     Windowed(u64),
     During(u64),
@@ -42,11 +44,13 @@ fn leaf() -> Gen<Term> {
         gens::u64_range(0..=4).map(Term::Recurs),
         ms().map(Term::Spaced),
         gens::u64_range(1..=50).map(Term::Exponential),
+        gens::u64_range(1..=50).map(Term::Fibonacci),
         ms().map(Term::Fixed),
         ms().map(Term::Windowed),
         ms().map(Term::During),
         ms().map(Term::Duration),
         gens::constant(Term::Once),
+        gens::constant(Term::Forever),
     ])
 }
 
@@ -81,6 +85,8 @@ fn to_json(t: &Term) -> Value {
         Term::Recurs(n) => json!({ "k": "recurs", "n": n }),
         Term::Spaced(ms) => json!({ "k": "spaced", "ms": ms }),
         Term::Exponential(ms) => json!({ "k": "exponential", "ms": ms }),
+        Term::Fibonacci(ms) => json!({ "k": "fibonacci", "ms": ms }),
+        Term::Forever => json!({ "k": "forever" }),
         Term::Fixed(ms) => json!({ "k": "fixed", "ms": ms }),
         Term::Windowed(ms) => json!({ "k": "windowed", "ms": ms }),
         Term::During(ms) => json!({ "k": "during", "ms": ms }),
@@ -99,6 +105,8 @@ fn build(t: &Term) -> Schedule<(), ()> {
         Term::Recurs(n) => Schedule::recurs(*n).ignore_output(),
         Term::Spaced(d) => Schedule::spaced(ms(*d)).ignore_output(),
         Term::Exponential(d) => Schedule::exponential(ms(*d)).ignore_output(),
+        Term::Fibonacci(d) => Schedule::fibonacci(ms(*d)).ignore_output(),
+        Term::Forever => Schedule::forever().ignore_output(),
         Term::Fixed(d) => Schedule::fixed(ms(*d)).ignore_output(),
         Term::Windowed(d) => Schedule::windowed(ms(*d)).ignore_output(),
         Term::During(d) => Schedule::during(ms(*d)).ignore_output(),

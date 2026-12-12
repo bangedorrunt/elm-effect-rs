@@ -53,6 +53,9 @@ jobs:
           git -C "$RUNNER_TEMP/effect" checkout -q FETCH_HEAD
           echo "EFFECT_SRC=$RUNNER_TEMP/effect/packages/effect/src" >> "$GITHUB_ENV"
 
+      - name: Effect core gap inventory is current
+        run: python3 scripts/effect-core-gaps.py "$EFFECT_SRC" | diff -u docs/parity/effect-core-gaps.md -
+
       - name: Spock (model check + proofs)
         run: spock check spec/
 

@@ -3,6 +3,12 @@
 Status: accepted 2026-11-11. This page is the boundary of the framework's
 Effect v4 claim. It is deliberately smaller than a full port.
 
+Update 2026-12-12: the goal is now every feature and behaviour of Effect's
+core primitives (not the whole ecosystem). This page still states what is
+claimed and evidenced today; the remaining work is listed, module by module,
+in [`effect-core-gaps.md`](effect-core-gaps.md), and each port that lands
+adds its witness here or in the law matrix.
+
 ## Claim
 
 The executable claim is:

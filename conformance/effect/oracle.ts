@@ -17,8 +17,9 @@ import readline from 'node:readline';
 
 type Term =
   | { k: 'recurs'; n: number }
-  | { k: 'spaced' | 'exponential' | 'fixed' | 'windowed' | 'during' | 'duration'; ms: number }
+  | { k: 'spaced' | 'exponential' | 'fibonacci' | 'fixed' | 'windowed' | 'during' | 'duration'; ms: number }
   | { k: 'once' }
+  | { k: 'forever' }
   | { k: 'upTo'; times: number; of: Term }
   | { k: 'max' | 'min' | 'concat'; a: Term; b: Term };
 
@@ -27,11 +28,13 @@ function build(t: Term): any {
     case 'recurs': return Schedule.recurs(t.n);
     case 'spaced': return Schedule.spaced(Duration.millis(t.ms));
     case 'exponential': return Schedule.exponential(Duration.millis(t.ms));
+    case 'fibonacci': return Schedule.fibonacci(Duration.millis(t.ms));
     case 'fixed': return Schedule.fixed(Duration.millis(t.ms));
     case 'windowed': return Schedule.windowed(Duration.millis(t.ms));
     case 'during': return Schedule.during(Duration.millis(t.ms));
     case 'duration': return Schedule.duration(Duration.millis(t.ms));
     case 'once': return Schedule.once;
+    case 'forever': return Schedule.forever;
     case 'upTo': return Schedule.upTo(build(t.of), { times: t.times });
     case 'max': return Schedule.max([build(t.a), build(t.b)]);
     case 'min': return Schedule.min([build(t.a), build(t.b)]);

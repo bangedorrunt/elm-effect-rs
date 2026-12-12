@@ -74,6 +74,14 @@ impl<A: Clone + Send> Ref<A> {
         previous
     }
 
+    /// `Ref.setAndGet`: store `value` and return it, in one step.
+    pub fn set_and_get(&self, value: A) -> A {
+        let mut inner = self.inner.lock().unwrap();
+        inner.value = value;
+        inner.version += 1;
+        inner.value.clone()
+    }
+
     /// `Ref.getAndUpdate`: store `f(current)` and return the PREVIOUS value,
     /// atomically.
     pub fn get_and_update(&self, f: impl Fn(&A) -> A) -> A {

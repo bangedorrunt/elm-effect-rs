@@ -500,6 +500,12 @@ impl<In: Send + Sync + 'static> Schedule<In, u64> {
             duration: delay,
         })
     }
+
+    /// Recur forever with no delay, outputting the step count (`forever`,
+    /// which Effect defines as `spaced(Duration.zero)`).
+    pub fn forever() -> Schedule<In, u64> {
+        Schedule::spaced(Duration::ZERO)
+    }
 }
 
 impl<In: Send + Sync + 'static> Schedule<In, ()> {
@@ -604,6 +610,24 @@ impl<In: Send + Sync + 'static> Schedule<In, Duration> {
             let shift = (meta.attempt - 1).min(63);
             let millis = base.as_millis().saturating_mul(1u64 << shift);
             let delay = Duration::from_millis(millis);
+            Decision::Continue {
+                output: delay,
+                duration: delay,
+            }
+        })
+    }
+
+    /// Delays growing as the Fibonacci sequence times `one`: `one`, `one`,
+    /// `2 * one`, `3 * one`, `5 * one`, ... forever (`fibonacci`). Outputs
+    /// the delay. Saturates instead of overflowing.
+    pub fn fibonacci(one: Duration) -> Schedule<In, Duration> {
+        let one = one.as_millis();
+        Schedule::from_step(move |meta| {
+            let (mut a, mut b) = (0u64, one);
+            for _ in 1..meta.attempt.min(200) {
+                (a, b) = (b, a.saturating_add(b));
+            }
+            let delay = Duration::from_millis(b);
             Decision::Continue {
                 output: delay,
                 duration: delay,

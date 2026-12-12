@@ -745,3 +745,10 @@ fn an_interrupt_ends_a_retry_backoff() {
     assert!(matches!(exit, Exit::Failure(ref cause) if cause.has_interrupts_only()));
     assert_eq!(started.load(Ordering::SeqCst), 1);
 }
+
+/// Effect 4 `Schedule.fibonacci`: delays `one, one, 2one, 3one, 5one, ...`.
+#[test]
+fn fibonacci_delays_follow_the_sequence() {
+    let policy = Schedule::<(), Duration>::fibonacci(Duration::from_millis(10));
+    assert_eq!(run_delays(&policy, &[(); 6]), vec![10, 10, 20, 30, 50, 80]);
+}
