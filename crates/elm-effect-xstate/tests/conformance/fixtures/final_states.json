@@ -1281,5 +1281,168 @@
       "finished"
     ]
   }
+},
+{
+  "name": "a_nested_final_state_takes_its_always_transition",
+  "description": "A final child of a compound state still takes its eventless transition, as upstream selects always transitions from every atomic node",
+  "source": "xstate@6.0.0-beta.12 commit 801fd71 packages/core/src/stateUtils.ts: selectEventlessTransitions walks every atomic node, final ones included; the macrostep loop runs only while the snapshot is active",
+  "machine": {
+    "initial": "Main",
+    "context": {
+      "log": []
+    },
+    "states": {
+      "Main": {
+        "type": "compound",
+        "initial": "Work"
+      },
+      "Work": {
+        "parent": "Main",
+        "on": {
+          "FINISH": "Finished"
+        }
+      },
+      "Finished": {
+        "type": "final",
+        "parent": "Main",
+        "entry": [
+          "finished"
+        ],
+        "exit": [
+          "left_finished"
+        ],
+        "always": [
+          {
+            "target": "After",
+            "actions": [
+              "finished->after"
+            ]
+          }
+        ]
+      },
+      "After": {
+        "entry": [
+          "after"
+        ]
+      }
+    }
+  },
+  "events": [
+    {
+      "type": "FINISH"
+    }
+  ],
+  "expected": {
+    "final_state": "After",
+    "done": false,
+    "trace": [
+      "finished",
+      "left_finished",
+      "finished->after",
+      "after"
+    ]
+  }
+},
+{
+  "name": "a_top_level_final_state_does_not_take_its_always_transition",
+  "description": "Reaching a top-level final state completes the machine, and a done machine takes no further micro-steps, so the final state's eventless transition never fires",
+  "source": "xstate@6.0.0-beta.12 commit 801fd71 packages/core/src/stateUtils.ts: selectEventlessTransitions walks every atomic node, final ones included; the macrostep loop runs only while the snapshot is active",
+  "machine": {
+    "initial": "Work",
+    "context": {
+      "log": []
+    },
+    "states": {
+      "Work": {
+        "on": {
+          "FINISH": "Finished"
+        }
+      },
+      "Finished": {
+        "type": "final",
+        "entry": [
+          "finished"
+        ],
+        "always": [
+          {
+            "target": "Work",
+            "actions": [
+              "finished->work"
+            ]
+          }
+        ]
+      }
+    }
+  },
+  "events": [
+    {
+      "type": "FINISH"
+    }
+  ],
+  "expected": {
+    "final_state": "Finished",
+    "done": true,
+    "trace": [
+      "finished"
+    ]
+  }
+},
+{
+  "name": "a_nested_final_state_ignores_its_own_events_but_its_parent_answers",
+  "description": "A final state takes no event transitions; the event goes on to its ancestors, so the parent's handler fires",
+  "source": "xstate@6.0.0-beta.12 commit 801fd71 packages/core/src/StateNode.ts: next() returns nothing for a final state, and selectEventTransitions keeps walking up",
+  "machine": {
+    "initial": "Main",
+    "context": {
+      "log": []
+    },
+    "states": {
+      "Main": {
+        "type": "compound",
+        "initial": "Finished",
+        "on": {
+          "PING": {
+            "target": "Other",
+            "actions": [
+              "main_ping"
+            ]
+          }
+        }
+      },
+      "Finished": {
+        "type": "final",
+        "parent": "Main",
+        "on": {
+          "PING": {
+            "target": "Ignored",
+            "actions": [
+              "final_ping"
+            ]
+          }
+        }
+      },
+      "Ignored": {
+        "parent": "Main"
+      },
+      "Other": {
+        "entry": [
+          "other"
+        ]
+      }
+    }
+  },
+  "events": [
+    {
+      "type": "PING"
+    }
+  ],
+  "expected": {
+    "final_state": "Other",
+    "done": false,
+    "trace": [
+      "main_ping",
+      "other"
+    ]
+  }
 }
 ]

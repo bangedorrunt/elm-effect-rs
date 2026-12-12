@@ -589,14 +589,15 @@ where
                 let Some(node) = self.node(ancestor) else {
                     continue;
                 };
-                let found: Option<Transition<S, E, C, CMD>> = if self.node_type(ancestor)
-                    == StateNodeType::Final
-                {
-                    None
-                } else if transient {
+                // A final state takes no event or delayed transitions (XState
+                // skips it and keeps walking up), but its `always`
+                // transitions are still selected, as upstream does.
+                let found: Option<Transition<S, E, C, CMD>> = if transient {
                     node.always
                         .iter()
                         .find_map(|transition| transition.resolve_for_selection(config, ctx, event))
+                } else if self.node_type(ancestor) == StateNodeType::Final {
+                    None
                 } else {
                     let mut indexed: Vec<(usize, (u8, usize))> = node
                         .transitions
@@ -1190,6 +1191,12 @@ where
         let mut handled_done: BTreeSet<S> = BTreeSet::new();
 
         for _ in 0..MAX_MICRO_STEPS {
+            // A machine that reached its top-level final state is done: like
+            // XState's macrostep loop, it takes no further micro-steps, so a
+            // final state's own `always` transitions do not fire there.
+            if self.root_done(&state.configuration) {
+                break;
+            }
             let transient = self.select(
                 &state.configuration,
                 &state.history,

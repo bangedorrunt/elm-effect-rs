@@ -96,6 +96,10 @@ pinned commit). Behaviour that changed for existing machines:
 - A machine whose initial top-level state is compound no longer ends when
   that state reaches a final child, and a machine that is done ignores
   later events.
+- A final state nested in a compound state now takes its `always`
+  transitions. A done machine takes no further micro-steps in the step that
+  completed it either, as upstream's macrostep loop stops once the snapshot
+  is no longer active.
 
 | Id | Case | Was | Now |
 |---|---|---|---|
@@ -105,12 +109,12 @@ pinned commit). Behaviour that changed for existing machines:
 | X4 | A transition from outside a parallel state that targets a state inside one region | Only the target's region was entered; sibling regions were missing from the configuration | Every region is entered, in document order (fixtures `entering_a_region_from_outside_enters_every_region`, `entering_a_later_region_from_outside_enters_the_earlier_ones_first`) |
 | X5 | A reentering transition whose targets stay inside its source, the source being a region | Sibling regions were exited and re-entered too | Only the source subtree is exited and re-entered (fixture `reentering_inside_a_region_keeps_the_sibling_regions`) |
 | X6 | Transition selection under a parallel state | An ancestor's transition was dropped whenever a descendant took one | One transition per active leaf, then conflicts by exit set (fixture `an_ancestor_transition_still_fires_for_a_region_without_one`) |
+| X8 | Transitions declared on a final state | A final state never took any transition | A nested final state takes its `always` transitions; event and delayed transitions on a final state are still skipped and the event goes on to its ancestors; a top-level final state ends the machine before its `always` can fire (fixtures `a_nested_final_state_takes_its_always_transition`, `a_top_level_final_state_does_not_take_its_always_transition`, `a_nested_final_state_ignores_its_own_events_but_its_parent_answers`) |
 
 ### Divergences
 
 | Id | Case | Upstream (6.0.0-beta.12) | Ours | Status |
 |---|---|---|---|---|
-| X8 | Transitions declared on a final state | `always` (and some event) transitions on a final state are taken | Never taken | Needs a decision |
 | X9 | Two transitions in one microstep both update context (possible only under a parallel state) | Each transition's context patch is computed from the snapshot the microstep started from, and the last patch wins | Actions run in order on one context, so every update lands | Needs a decision: our actions take `&mut C`, so matching upstream means patch-style actions |
 
 Each has a matching branch in `known` in the differential;
@@ -141,7 +145,6 @@ says which engine upstream agrees with. About 98% of runs agree outright.
 | P2 | A parallel state targeting itself without `reenter` | Nothing happens | Its regions are exited and re-entered |
 | P3 | An ancestor's transition under a parallel state, when a descendant takes one for the same event | The ancestor's transition is dropped (beta.3 selection) | Kept unless the exit sets meet |
 | P4 | A transition that leaves its parallel region | The parallel state and the source region stay (beta.1 behaviour) | The parallel state is exited and re-entered (X1) |
-| X8 | Transitions declared on a final state | Taken, as upstream does | Ours never takes them |
 | X9 | Two context updates in one microstep | Patches as upstream | Ours applies both |
 
 Labels name the first pattern found in the machine, so a run labelled P3 or

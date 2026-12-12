@@ -393,13 +393,6 @@ fn known(machine: &Value, _ours: &Value, _theirs: &Value) -> Option<&'static str
             .unwrap_or("atomic")
             .to_owned()
     };
-    let ts = transitions(machine);
-    // X8: transitions declared on a final state. Upstream still takes a
-    // final state's `always` transitions (and some event transitions); we
-    // never select a transition from a final state.
-    if ts.iter().any(|(s, _, _, _)| kind(s) == "final") {
-        return Some("x8-transition-on-final-state");
-    }
     // X9: two transitions that update context fire in the same microstep.
     // Upstream computes each transition's context patch from the snapshot
     // the microstep started from, so the last patch wins (both set
@@ -747,7 +740,7 @@ fn generated_statecharts_agree_with_plusthree() {
 
 /// Known differences between our engine and plusthree 0.1.9 (which follows
 /// XState 6.0.0-beta.3). P1 to P4 are plusthree's (upstream beta.12 agrees
-/// with us); X8 and X9 are ours (plusthree agrees with upstream).
+/// with us); X9 is ours (plusthree agrees with upstream).
 fn known_plusthree(machine: &Value, ours: &Value, theirs: &Value) -> Option<&'static str> {
     if std::env::var("PLUSTHREE_KNOWN").is_ok_and(|v| v == "fail") {
         return None;
@@ -779,10 +772,6 @@ fn known_plusthree(machine: &Value, ours: &Value, theirs: &Value) -> Option<&'st
         return Some("p1-entry-without-exit");
     }
     let ts = transitions(machine);
-    // X8 (ours): plusthree, like upstream, takes transitions on final states.
-    if ts.iter().any(|(s, _, _, _)| kind(s) == "final") {
-        return Some("x8-transition-on-final-state");
-    }
     // P2: a parallel state targeting itself without `reenter` is a no-op in
     // plusthree; upstream and we exit and re-enter its regions.
     if ts

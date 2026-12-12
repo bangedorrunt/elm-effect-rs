@@ -12,7 +12,7 @@ npm run check
 ```
 
 `check` compares final active leaves, `done`, final context and the action
-trace for 127 cases (126 agree, 1 skipped) against the npm
+trace for 130 cases (129 agree, 1 skipped) against the npm
 `xstate@6.0.0-beta.12` build. The harness queues plain actions with `enq`, so
 they run in effect order (exit, transition actions, entry), the same as this
 crate's law L1; it also passes `reenter` through. `check:traces` is the same

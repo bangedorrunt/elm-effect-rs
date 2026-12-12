@@ -915,6 +915,15 @@ const FEATURES: &[Feature] = &[
         ],
     },
     Feature {
+        name: "final_state_transitions",
+        fixture: "final_states.json",
+        cases: &[
+            "a_nested_final_state_takes_its_always_transition",
+            "a_top_level_final_state_does_not_take_its_always_transition",
+            "a_nested_final_state_ignores_its_own_events_but_its_parent_answers",
+        ],
+    },
+    Feature {
         name: "parallel_root_cross_region",
         fixture: "parallel.json",
         cases: &["parallel_root_cross_region_preserves_source"],
