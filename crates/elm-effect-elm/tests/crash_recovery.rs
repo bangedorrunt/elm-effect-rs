@@ -1,11 +1,13 @@
 //! Crash recovery at each append boundary. A flaky log fails after a fixed
-//! budget of appends, which stands in for a crash. One test function runs
-//! every scenario in order, because the provider counter is process-global.
+//! budget of appends, which stands in for a crash. The provider counter is
+//! process-global, so every test holds `SERIAL` for its whole body: the test
+//! harness runs tests on parallel threads, and an unserialized sibling's runs
+//! would land between a test's `before` and its assertion.
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use elm_effect::{Effect, ManagedRuntime};
 use elm_effect_elm::{
@@ -17,6 +19,18 @@ use elm_effect_journal::durable_log::{AppendError, DurableLog, FileLog, MemLog, 
 use serde::{Deserialize, Serialize};
 
 static PROVIDER_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+/// Held by every test that reads `PROVIDER_RUNS`.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+/// Takes the counter lock. A test that panicked while holding it poisons the
+/// mutex; the counter is only ever compared as a delta, so the next test can
+/// still run on it.
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// What the provider offers for a command. Plain has no retry and no query,
 /// so an uncertain outcome must be refused.
@@ -218,6 +232,7 @@ impl Drop for Scratch {
 
 #[test]
 fn crash_at_each_boundary_recovers_exactly_once() {
+    let _serial = serial();
     // Scenario 1: the message reached the log, but the intent did not. The
     // command never started, so recovery runs it exactly once.
     let inner: Arc<dyn DurableLog> = Arc::new(MemLog::new());
@@ -363,6 +378,7 @@ fn crash_at_each_boundary_recovers_exactly_once() {
 
 #[test]
 fn a_crash_on_the_file_log_recovers_after_a_real_restart() {
+    let _serial = serial();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()

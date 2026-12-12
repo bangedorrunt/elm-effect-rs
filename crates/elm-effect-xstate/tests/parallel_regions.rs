@@ -132,8 +132,8 @@ fn a_region_that_ignores_the_event_keeps_its_state() {
         outcome.configuration.leaves().copied().collect::<Vec<_>>(),
         [Region::LeftB, Region::RightA]
     );
-    assert!(outcome.context.log.contains(&"enter_right_a".to_string()));
-    assert!(!outcome.context.log.contains(&"right_a".to_string()));
+    assert!(outcome.context.log.iter().any(|e| e == "enter_right_a"));
+    assert!(!outcome.context.log.iter().any(|e| e == "right_a"));
 }
 
 #[test]
