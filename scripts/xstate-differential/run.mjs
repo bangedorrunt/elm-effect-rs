@@ -57,7 +57,7 @@ function runActions(actions, args, enq, trace) {
       next[key] = args.event?.[key];
       patch[key] = next[key];
     } else {
-      trace.push(action);
+      enq(() => trace.push(action));
     }
   }
   return Object.keys(patch).length > 0 ? patch : undefined;
@@ -155,6 +155,7 @@ function transition(rule, trace) {
         xstateTarget
       );
     }
+    if (rule.reenter) result.reenter = true;
     if (patch) result.context = patch;
     return result;
   };

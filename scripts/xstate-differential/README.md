@@ -11,13 +11,12 @@ npm ci
 npm run check
 ```
 
-`check` compares final active leaves, `done`, and final context for 119 cases
-(118 agree, 1 skipped). It deliberately does not compare action traces. The npm
-`xstate@6.0.0-beta.1` build evaluates inline transition functions during
-selection and queues `enq` effects after entry, while this crate's L1 contract
-is exit, transition actions, entry. `npm run check:traces` prints those
-differences for inspection; trace ordering remains covered by
-`cargo test -p elm-effect-xstate`.
+`check` compares final active leaves, `done`, final context and the action
+trace for 127 cases (126 agree, 1 skipped) against the npm
+`xstate@6.0.0-beta.12` build. The harness queues plain actions with `enq`, so
+they run in effect order (exit, transition actions, entry), the same as this
+crate's law L1; it also passes `reenter` through. `check:traces` is the same
+check and stays for old scripts.
 
 Excluded:
 
@@ -26,10 +25,11 @@ Excluded:
 - `emitted_payloads_reach_inspection`: emitted events are not exposed on the
   snapshot the harness reads.
 
-The ninety upstream-derived vectors cite
-`xstate@6.0.0-beta.1 commit d56483f` in their `source` field. The npm version
-and the source commit share a version string but are built separately, which
-is why trace ordering is not asserted here.
+Upstream-derived vectors cite `xstate@6.0.0-beta.1 commit d56483f`
+in their `source` field; a case whose answer changed since then, and the
+transition-scope cases added for beta.12, cite beta.12
+instead. The random-statechart differential in `conformance/` runs the source
+pinned in `docs/parity/upstream.toml`.
 
 The workflow in `.github/workflows/xstate-differential.yml` runs this check
 only when the fixtures or harness change. It is separate from the bare-cargo

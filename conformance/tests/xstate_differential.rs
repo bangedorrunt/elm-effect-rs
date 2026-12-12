@@ -344,15 +344,30 @@ fn transitions(machine: &Value) -> Vec<(String, Option<String>, bool, String)> {
     out
 }
 
-fn is_descendant(machine: &Value, node: &str, of: &str) -> bool {
-    let mut at = machine["states"][node]["parent"].as_str();
-    while let Some(p) = at {
-        if p == of {
-            return true;
+/// `(source, trigger)` for every transition that runs `assign:count+=1`.
+fn assigning_transitions(machine: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (name, node) in machine["states"].as_object().into_iter().flatten() {
+        let assigns = |rule: &Value| {
+            rule["actions"].as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|x| x.as_str().is_some_and(|x| x.starts_with("assign:")))
+            })
+        };
+        for (event, rules) in node["on"].as_object().into_iter().flatten() {
+            for rule in rules.as_array().into_iter().flatten() {
+                if assigns(rule) {
+                    out.push((name.clone(), event.clone()));
+                }
+            }
         }
-        at = machine["states"][p]["parent"].as_str();
+        for rule in node["always"].as_array().into_iter().flatten() {
+            if assigns(rule) {
+                out.push((name.clone(), String::new()));
+            }
+        }
     }
-    false
+    out
 }
 
 fn ancestors(machine: &Value, node: &str) -> Vec<String> {
@@ -368,7 +383,7 @@ fn ancestors(machine: &Value, node: &str) -> Vec<String> {
 /// Known, documented differences from upstream (docs/parity/conformance.md).
 /// A run that differs and contains one is counted under its name and passes,
 /// so the search goes on past it. `XSTATE_KNOWN=fail` turns them off.
-fn known(machine: &Value, ours: &Value, theirs: &Value) -> Option<&'static str> {
+fn known(machine: &Value, _ours: &Value, _theirs: &Value) -> Option<&'static str> {
     if std::env::var("XSTATE_KNOWN").is_ok_and(|v| v == "fail") {
         return None;
     }
@@ -379,87 +394,26 @@ fn known(machine: &Value, ours: &Value, theirs: &Value) -> Option<&'static str> 
             .to_owned()
     };
     let ts = transitions(machine);
-    // X2: a parallel state targeting one of its own descendants without
-    // `reenter` leaves the targeted region in place upstream; we exit and
-    // re-enter it, as for a compound source.
-    if ts.iter().any(|(s, t, re, _)| {
-        !re && kind(s) == "parallel" && t.as_deref().is_some_and(|t| is_descendant(machine, t, s))
-    }) {
-        return Some("x2-parallel-source-to-own-region");
-    }
-    // X1: a transition that leaves its parallel region (to a sibling region,
-    // the parallel state itself or above). Upstream takes the domain from
-    // the nearest compound ancestor and resolves conflicts by comparing exit
-    // sets, so such a transition exits and re-enters the parallel state and
-    // conflicts with the other regions' transitions. We use the parallel
-    // state as the domain and never let two regions' transitions conflict.
-    if ts.iter().any(|(s, t, _, _)| {
-        let Some(t) = t.as_deref() else { return false };
-        let up = ancestors(machine, s);
-        up.windows(2).any(|w| {
-            let (region, parallel) = (&w[0], &w[1]);
-            kind(parallel) == "parallel" && t != region && !is_descendant(machine, t, region)
-        })
-    }) {
-        return Some("x1-region-leaving-transition");
-    }
-    // X5: a reentering transition whose targets stay inside its source.
-    // Upstream's domain is the source itself, so only the source's subtree is
-    // exited; ours is the source's parent, which exits the sibling regions
-    // too when that parent is parallel.
-    if ts.iter().any(|(s, t, re, _)| {
-        *re && t
-            .as_deref()
-            .is_some_and(|t| t == s || is_descendant(machine, t, s))
-            && machine["states"][s.as_str()]["parent"]
-                .as_str()
-                .is_some_and(|p| kind(p) == "parallel")
-    }) {
-        return Some("x5-reenter-inside-region-exits-siblings");
-    }
-    // X6: transition selection under a parallel state. Upstream selects a
-    // transition per active leaf (so an ancestor's transition is still taken
-    // for a region that has none) and drops one only when exit sets meet; we
-    // drop an ancestor's transition whenever any descendant takes one, and
-    // treat a non-reentering self-target as conflicting with it.
-    let parallel_ancestor = |n: &str| ancestors(machine, n).iter().any(|a| kind(a) == "parallel");
-    if ts.iter().any(|(s, t, re, _)| {
-        !re && t.as_deref() == Some(s.as_str())
-            && matches!(kind(s).as_str(), "compound" | "parallel")
-    }) || ts.iter().any(|(a, _, _, ea)| {
-        parallel_ancestor(a)
-            && ts
-                .iter()
-                .any(|(d, _, _, ed)| ed == ea && is_descendant(machine, d, a))
-    }) {
-        return Some("x6-selection-under-parallel");
-    }
     // X8: transitions declared on a final state. Upstream still takes a
     // final state's `always` transitions (and some event transitions); we
     // never select a transition from a final state.
     if ts.iter().any(|(s, _, _, _)| kind(s) == "final") {
         return Some("x8-transition-on-final-state");
     }
-    // X3: when the initial top-level state is compound or parallel and
-    // completes, we end the whole machine (`root_done` treats it as the
-    // declared root); upstream only a top-level final state or the root
-    // completing ends it.
-    let initial = machine["initial"].as_str().unwrap_or_default();
-    // After that, the configuration stays as it was and later events still
-    // run, so the same exits can run twice.
-    let exits = |run: &Value| {
-        run["trace"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|a| a.as_str() == Some(&format!("out:{initial}")))
-            .count()
-    };
-    if matches!(kind(initial).as_str(), "compound" | "parallel")
-        && ((ours["done"] == json!(true) && theirs["done"] == json!(false))
-            || exits(ours) > exits(theirs))
-    {
-        return Some("x3-initial-state-completion-ends-machine");
+    // X9: two transitions that update context fire in the same microstep.
+    // Upstream computes each transition's context patch from the snapshot
+    // the microstep started from, so the last patch wins (both set
+    // `count = 1`); our actions run in order on the same context, so both
+    // updates land (`count = 2`). Only possible when one of the sources
+    // sits under a parallel state.
+    let parallel_ancestor = |n: &str| ancestors(machine, n).iter().any(|a| kind(a) == "parallel");
+    let assigning = assigning_transitions(machine);
+    if assigning.iter().enumerate().any(|(i, (a, ea))| {
+        assigning[i + 1..]
+            .iter()
+            .any(|(b, eb)| ea == eb && (parallel_ancestor(a) || parallel_ancestor(b)))
+    }) {
+        return Some("x9-parallel-context-patches");
     }
     None
 }

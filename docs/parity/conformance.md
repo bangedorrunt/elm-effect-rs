@@ -61,9 +61,9 @@ drop its branch from the `ours` model (or the model itself once it equals
 ## XState v6 (elm-effect-xstate `DynamicMachine`)
 
 Upstream: `statelyai/xstate` `packages/core`, version 6.0.0-beta.12 at the
-commit pinned in `docs/parity/upstream.toml`. The older fixture differential
-(`scripts/xstate-differential`) still runs the hand-written fixtures against
-the npm 6.0.0-beta.1 build.
+commit pinned in `docs/parity/upstream.toml`. The fixture differential
+(`scripts/xstate-differential`) runs the hand-written fixtures against the
+npm 6.0.0-beta.12 build and compares leaves, `done`, context and the trace.
 
 Evidence:
 
@@ -72,33 +72,47 @@ Evidence:
   guarded, reentering and targetless transitions, bounded `always`) with an
   event sequence. Our engine and upstream (`conformance/xstate/oracle.mjs`,
   run on the pinned source) must agree on active leaves, `done`, context and
-  the action trace. About 97% of generated runs agree outright; the rest
+  the action trace. About 99% of generated runs agree outright; the rest
   differ only by a known difference below.
-- The oracle enqueues plain actions with `enq`, so they run in effect order.
-  With that, upstream's order is exit, transition actions, entry, the same as
-  our law L1. The trace differences `scripts/xstate-differential` reports
-  come from its harness recording actions while transitions are selected,
-  not from XState. It also drops `reenter`.
+- The oracle and the fixture runner enqueue plain actions with `enq`, so
+  they run in effect order. With that, upstream's order is exit, transition
+  actions, entry, the same as our law L1.
 
 ### Fixed
 
+Transition scope now follows upstream's `getTransitionDomain`,
+`computeExitSet` and `removeConflictingTransitions` (stateUtils.ts at the
+pinned commit). Behaviour that changed for existing machines:
+
+- A transition that leaves its parallel region exits and re-enters the
+  parallel state (and every region in it), instead of keeping the source
+  region.
+- Two regions' transitions now conflict when their exit sets meet; the one
+  selected first (document order of the active leaves) wins, unless the
+  other's source is a descendant of it.
+- An ancestor's transition still fires for a region that has none of its
+  own, alongside the region transitions.
+- A reentering transition inside a region resets only that region.
+- A machine whose initial top-level state is compound no longer ends when
+  that state reaches a final child, and a machine that is done ignores
+  later events.
+
 | Id | Case | Was | Now |
 |---|---|---|---|
+| X1 | A transition that leaves its parallel region (sibling region, the parallel state, or above) | Domain was the parallel state; transitions from different regions never conflicted | Domain is the nearest compound ancestor; exit-set conflicts as upstream (fixtures `cross_region_transition_keeps_the_source_region`, `a_region_leaf_targeting_its_parallel_state_resets_every_region`) |
+| X2 | A parallel state targets one of its own regions without `reenter` | The region was exited and re-entered from the parallel state | Only the targeted region's active leaves are exited (fixture `parallel_source_targeting_its_own_region_leaves_the_siblings`) |
+| X3 | The initial top-level state is compound or parallel and completes | The machine reported `done` but kept handling events | Only a top-level final state (or every region of a parallel root) ends the machine; a done machine ignores events (fixtures `a_top_level_compound_reaching_its_final_child_is_not_done`, `a_completed_top_level_compound_does_not_end_the_machine`) |
 | X4 | A transition from outside a parallel state that targets a state inside one region | Only the target's region was entered; sibling regions were missing from the configuration | Every region is entered, in document order (fixtures `entering_a_region_from_outside_enters_every_region`, `entering_a_later_region_from_outside_enters_the_earlier_ones_first`) |
+| X5 | A reentering transition whose targets stay inside its source, the source being a region | Sibling regions were exited and re-entered too | Only the source subtree is exited and re-entered (fixture `reentering_inside_a_region_keeps_the_sibling_regions`) |
+| X6 | Transition selection under a parallel state | An ancestor's transition was dropped whenever a descendant took one | One transition per active leaf, then conflicts by exit set (fixture `an_ancestor_transition_still_fires_for_a_region_without_one`) |
 
 ### Divergences
 
 | Id | Case | Upstream (6.0.0-beta.12) | Ours | Status |
 |---|---|---|---|---|
-| X1 | A transition that leaves its parallel region (sibling region, the parallel state, or above) | Domain is the nearest compound ancestor; exits and re-enters the parallel state; conflicts are resolved by comparing exit sets | Domain is the parallel state; transitions from different regions never conflict | Upstream changed since beta.1: fixture `cross_region_transition_keeps_the_source_region` (cites beta.1) now disagrees. Needs a decision |
-| X2 | A parallel state targets one of its own regions without `reenter` | The region stays as it is | The region is exited and re-entered | Needs a decision |
-| X3 | The initial top-level state is compound or parallel and completes | The machine keeps running (only a top-level final state or the root ends it) | The machine reports `done`, runs exits, yet keeps its configuration and handles later events | Likely bug (`root_done` treats the initial state as the declared root); needs a decision because builder machines rely on it |
-| X5 | A reentering transition whose targets stay inside its source, the source being a region | Only the source subtree is exited and re-entered | Sibling regions are exited and re-entered too | Needs a decision |
-| X6 | Transition selection under a parallel state | One transition per active leaf, then conflicts by exit set; an ancestor's transition still fires for a region with none | An ancestor's transition is dropped whenever a descendant takes one | Needs a decision |
 | X8 | Transitions declared on a final state | `always` (and some event) transitions on a final state are taken | Never taken | Needs a decision |
+| X9 | Two transitions in one microstep both update context (possible only under a parallel state) | Each transition's context patch is computed from the snapshot the microstep started from, and the last patch wins | Actions run in order on one context, so every update lands | Needs a decision: our actions take `&mut C`, so matching upstream means patch-style actions |
 
-X1, X2, X5 and X6 are one design question: whether to port upstream's
-`getTransitionDomain` and exit-set conflict rules. X3 and X8 are separate.
 Each has a matching branch in `known` in the differential;
 `XSTATE_KNOWN=fail` makes them fail again.
 

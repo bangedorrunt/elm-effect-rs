@@ -14,6 +14,14 @@ use std::sync::Arc;
 /// stopped machine instead of a hung one (ADR-0007 law L2).
 const MAX_MICRO_STEPS: usize = 100;
 
+/// Where a transition's exit and entry stop. `node` is `None` for the
+/// implicit root. `exits_source` marks a reentering transition whose targets
+/// stay inside its source: the source itself is exited and re-entered.
+struct Domain<S> {
+    node: Option<S>,
+    exits_source: bool,
+}
+
 /// One transition chosen for this macro-step, and the node that declares it.
 #[derive(Clone)]
 struct Selected<S, E, C, CMD> {
@@ -181,67 +189,6 @@ where
         self.compiled.is_strict_descendant(child, ancestor)
     }
 
-    /// Deepest shared ancestor. `None` is the implicit machine root.
-    fn lca(&self, first: &S, second: &S) -> Option<S> {
-        let first_path = self.path_from_root(first);
-        let second_path = self.path_from_root(second);
-        let mut common = None;
-        for (a, b) in first_path.iter().zip(second_path.iter()) {
-            if a == b {
-                common = Some(a.clone());
-            } else {
-                break;
-            }
-        }
-        common
-    }
-
-    /// The states that stay active across this transition (ADR-0007 law L1).
-    ///
-    /// A target equal to the source exits and re-enters it. A target strictly
-    /// inside the source keeps the source active. A target strictly above the
-    /// source exits and re-enters that ancestor. Everything else exits below
-    /// the deepest shared ancestor.
-    fn transition_domain_single(&self, source: &S, target: &S, reenter: bool) -> Option<S> {
-        if target == source {
-            return if reenter {
-                self.parent_of(source)
-            } else {
-                Some(source.clone())
-            };
-        }
-        if self.is_strict_descendant(target, source) {
-            if reenter {
-                return self.parent_of(source);
-            }
-            return self
-                .parallel_target_region(source, target)
-                .or_else(|| Some(source.clone()));
-        }
-        if self.is_strict_descendant(source, target) {
-            return self.parent_of(target);
-        }
-        let domain = self.lca(source, target);
-        domain
-            .as_ref()
-            .and_then(|ancestor| self.parallel_target_region(ancestor, target))
-            .or(domain)
-    }
-
-    /// The target's region when the transition domain is a parallel node.
-    ///
-    /// XState keeps the other regions active when a transition reaches into
-    /// one region, including when the source leaf is in a different region.
-    fn parallel_target_region(&self, ancestor: &S, target: &S) -> Option<S> {
-        if self.node_type(ancestor) != StateNodeType::Parallel {
-            return None;
-        }
-        let path = self.path_from_root(target);
-        let position = path.iter().position(|node| node == ancestor)?;
-        let region = path.get(position + 1)?;
-        (region != target).then(|| region.clone())
-    }
-
     /// Resolve history targets to the states they actually enter, following
     /// XState's effective-target rule: a recorded deep history contributes its
     /// leaves, shallow history its immediate children, and an unvisited history
@@ -287,14 +234,37 @@ where
         effective
     }
 
-    /// Keep a parallel domain only as wide as the region that contains every
-    /// target, so sibling regions are not reset by a region-local transition.
+    /// Whether a domain is a parallel node. `None` is the implicit root,
+    /// parallel only for a [`MachineBuilder::root_parallel`] machine.
+    fn is_parallel_domain(&self, domain: Option<&S>) -> bool {
+        match domain {
+            Some(node) => self.node_type(node) == StateNodeType::Parallel,
+            None => self.root_parallel,
+        }
+    }
+
+    /// A domain's regions: its children other than history nodes.
+    fn domain_children(&self, domain: Option<&S>) -> &[S] {
+        match domain {
+            Some(node) => self.children(node),
+            None => self.top_level_children(),
+        }
+    }
+
+    fn within(&self, node: &S, domain: Option<&S>) -> bool {
+        domain.is_none_or(|domain| self.is_strict_descendant(node, domain))
+    }
+
+    /// Narrow a parallel domain to the one region that holds every target,
+    /// so a transition confined to a region leaves its siblings alone
+    /// (XState `narrowParallelDomain`).
     fn narrow_parallel_domain(&self, domain: Option<S>, targets: &[S]) -> Option<S> {
-        let mut narrowed = domain?;
-        while self.node_type(&narrowed) == StateNodeType::Parallel {
+        let mut narrowed = domain;
+        while self.is_parallel_domain(narrowed.as_ref()) {
             let Some(region) = self
-                .children(&narrowed)
+                .domain_children(narrowed.as_ref())
                 .iter()
+                .filter(|child| !self.is_history(child))
                 .find(|child| {
                     targets
                         .iter()
@@ -304,57 +274,159 @@ where
             else {
                 break;
             };
-            narrowed = region;
+            narrowed = Some(region);
         }
-        Some(narrowed)
+        narrowed
     }
 
-    /// The transition domain for a target set. A single target keeps the
-    /// documented self/descendant/ancestor rules; several targets take the
-    /// deepest proper common ancestor of the source and every target.
+    /// Where a transition's exit and entry stop: XState 6's
+    /// `getTransitionDomain`, with `None` for the implicit root.
+    ///
+    /// Targets inside the source keep the source (narrowed past parallel
+    /// nodes), unless the transition reenters, which exits and re-enters the
+    /// source itself. Otherwise the domain is the least common ancestor of the
+    /// source and every target, narrowed the same way; when that ancestor is a
+    /// parallel node whose regions the transition crosses, the parallel node
+    /// is exited too, so the domain is its nearest compound ancestor.
     fn transition_domain(
         &self,
         source: &S,
         targets: &[S],
         history: &BTreeMap<S, Configuration<S>>,
         reenter: bool,
-    ) -> Option<S> {
-        if targets.len() == 1 {
-            return self.transition_domain_single(source, &targets[0], reenter);
-        }
+    ) -> Domain<S> {
         let effective = self.effective_targets(targets, history);
-        if effective.is_empty() {
-            return None;
-        }
-        if effective.len() == 1 {
-            return self.transition_domain_single(source, &effective[0], reenter);
-        }
-        if effective
-            .iter()
-            .all(|target| target == source || self.is_strict_descendant(target, source))
+        // A history target that restores the source itself exits and
+        // re-enters the source, unlike a plain self-target.
+        let restores_source = targets.iter().any(|target| self.is_history(target))
+            && effective.iter().any(|target| target == source);
+        if !restores_source
+            && effective
+                .iter()
+                .all(|target| target == source || self.is_strict_descendant(target, source))
         {
-            if reenter {
-                return self.parent_of(source);
-            }
-            return self.narrow_parallel_domain(Some(source.clone()), &effective);
+            return if reenter {
+                Domain {
+                    node: Some(source.clone()),
+                    exits_source: true,
+                }
+            } else {
+                Domain {
+                    node: self.narrow_parallel_domain(Some(source.clone()), &effective),
+                    exits_source: false,
+                }
+            };
         }
 
-        let source_path = self.path_from_root(source);
-        let mut common = None;
-        for (position, node) in source_path.iter().enumerate() {
-            let shared = effective.iter().all(|target| {
-                let target_path = self.path_from_root(target);
-                target_path.get(position) == Some(node) && target_path.len() > position + 1
-            });
-            if !shared {
-                break;
+        let mut all = effective.clone();
+        all.push(source.clone());
+        let (head, tail) = all.split_first().expect("the source is always present");
+        let proper: Vec<Option<S>> = self
+            .ancestry(head)
+            .iter()
+            .skip(1)
+            .cloned()
+            .map(Some)
+            .chain(std::iter::once(None))
+            .collect();
+        for ancestor in proper {
+            if !tail.iter().all(|node| self.within(node, ancestor.as_ref())) {
+                continue;
             }
-            common = Some(node.clone());
+            if self.is_parallel_domain(ancestor.as_ref())
+                && self.narrow_parallel_domain(ancestor.clone(), &all) == ancestor
+            {
+                // Crossing a parallel node's regions exits the parallel node:
+                // the domain is its nearest compound ancestor (or the root).
+                let node = ancestor.as_ref().and_then(|ancestor| {
+                    self.ancestry(ancestor)
+                        .iter()
+                        .skip(1)
+                        .find(|parent| self.node_type(parent) == StateNodeType::Compound)
+                        .cloned()
+                });
+                return Domain {
+                    node,
+                    exits_source: false,
+                };
+            }
+            let node = if reenter {
+                ancestor
+            } else {
+                self.narrow_parallel_domain(ancestor, &effective)
+            };
+            return Domain {
+                node,
+                exits_source: false,
+            };
         }
-        if reenter {
-            return common;
+        Domain {
+            node: None,
+            exits_source: false,
         }
-        self.narrow_parallel_domain(common, &effective)
+    }
+
+    /// The active nodes a transition exits (XState `computeExitSet`).
+    fn exit_set(&self, active: &BTreeSet<S>, domain: &Domain<S>) -> BTreeSet<S> {
+        active
+            .iter()
+            .filter(|node| {
+                self.within(node, domain.node.as_ref())
+                    || (domain.exits_source && domain.node.as_ref() == Some(node))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Drop transitions whose exit sets overlap an earlier one's, keeping the
+    /// one from the deeper source (XState `removeConflictingTransitions`).
+    /// Targetless transitions exit nothing and never conflict.
+    fn remove_conflicts(
+        &self,
+        selected: Vec<Selected<S, E, C, CMD>>,
+        config: &Configuration<S>,
+        history: &BTreeMap<S, Configuration<S>>,
+    ) -> Vec<Selected<S, E, C, CMD>> {
+        if selected.len() < 2 {
+            return selected;
+        }
+        let active = self.active_nodes(config);
+        // Each kept transition with the set of states it exits.
+        type Kept<S, E, C, CMD> = Vec<(Selected<S, E, C, CMD>, BTreeSet<S>)>;
+        let mut kept: Kept<S, E, C, CMD> = Vec::new();
+        for candidate in selected {
+            let exits = if candidate.transition.is_targetless() {
+                BTreeSet::new()
+            } else {
+                let domain = self.transition_domain(
+                    &candidate.source,
+                    candidate.transition.target_states(),
+                    history,
+                    candidate.transition.is_reentering(),
+                );
+                self.exit_set(&active, &domain)
+            };
+            let mut preempted = false;
+            let mut remove = Vec::new();
+            for (index, (other, other_exits)) in kept.iter().enumerate() {
+                if exits.is_disjoint(other_exits) {
+                    continue;
+                }
+                if self.is_strict_descendant(&candidate.source, &other.source) {
+                    remove.push(index);
+                } else {
+                    preempted = true;
+                    break;
+                }
+            }
+            if !preempted {
+                for index in remove.into_iter().rev() {
+                    kept.remove(index);
+                }
+                kept.push((candidate, exits));
+            }
+        }
+        kept.into_iter().map(|(selected, _)| selected).collect()
     }
 
     /// Every active node, leaves and their ancestors.
@@ -390,10 +462,9 @@ where
             return !children.is_empty()
                 && children.iter().all(|child| self.node_done(config, child));
         }
-        self.node_done(config, &self.initial_state)
-            || config.leaves().any(|leaf| {
-                self.node_type(leaf) == StateNodeType::Final && self.parent_of(leaf).is_none()
-            })
+        config.leaves().any(|leaf| {
+            self.node_type(leaf) == StateNodeType::Final && self.parent_of(leaf).is_none()
+        })
     }
 
     fn node_done(&self, config: &Configuration<S>, id: &S) -> bool {
@@ -498,14 +569,19 @@ where
     fn select(
         &self,
         config: &Configuration<S>,
+        history: &BTreeMap<S, Configuration<S>>,
         ctx: &C,
         event: &E,
         transient: bool,
     ) -> Vec<Selected<S, E, C, CMD>> {
         let mut selected: Vec<Selected<S, E, C, CMD>> = Vec::new();
         let mut chosen: BTreeSet<S> = BTreeSet::new();
+        // Leaves in document order, as XState walks them: the order decides
+        // which of two conflicting transitions is kept.
+        let mut leaves: Vec<&S> = config.leaves().collect();
+        leaves.sort_by_key(|leaf| self.compiled.pre_order_idx(leaf));
 
-        for leaf in config.leaves() {
+        for leaf in leaves {
             for ancestor in self.ancestry(leaf).iter() {
                 if chosen.contains(ancestor) {
                     break;
@@ -556,13 +632,7 @@ where
             }
         }
 
-        let sources: Vec<S> = selected.iter().map(|item| item.source.clone()).collect();
-        selected.retain(|item| {
-            !sources.iter().any(|other| {
-                other != &item.source && self.is_strict_descendant(other, &item.source)
-            })
-        });
-        selected
+        self.remove_conflicts(selected, config, history)
     }
 
     /// The deepest completed node with an enabled `on_done` transition.
@@ -917,19 +987,19 @@ where
             return;
         };
         let mut later: Vec<S> = Vec::new();
-        let regions = |parent: &S,
+        let regions = |parent: Option<&S>,
                        next: &S,
                        state: &mut MachineState<S, C>,
                        entered: &mut BTreeSet<S>,
                        out: &mut Outbox<'_, S, CMD, E>,
                        later: &mut Vec<S>| {
             // A history target restores (or defaults) the regions itself.
-            if self.node_type(parent) != StateNodeType::Parallel || self.is_history(next) {
+            if !self.is_parallel_domain(parent) || self.is_history(next) {
                 return;
             }
             let mut after = Vec::new();
             let mut seen_next = false;
-            for child in self.children(parent) {
+            for child in self.domain_children(parent) {
                 if child == next {
                     seen_next = true;
                 } else if !self.is_history(child)
@@ -946,12 +1016,19 @@ where
             // Deepest regions are entered first, so push in reverse.
             later.extend(after.into_iter().rev());
         };
-        if let Some(above) = above {
-            regions(above, &path[0], state, entered, out, &mut later);
-        }
+        // `above` is `None` when the domain is the implicit root, whose
+        // regions are the top-level states of a parallel-root machine.
+        regions(above, &path[0], state, entered, out, &mut later);
         for (index, ancestor) in ancestors.iter().enumerate() {
             self.enter_self(ancestor, state, entered, event, out);
-            regions(ancestor, &path[index + 1], state, entered, out, &mut later);
+            regions(
+                Some(ancestor),
+                &path[index + 1],
+                state,
+                entered,
+                out,
+                &mut later,
+            );
         }
         self.enter_target(last, state, entered, event, out);
         while let Some(region) = later.pop() {
@@ -1032,16 +1109,13 @@ where
                 &state.history,
                 selection.transition.is_reentering(),
             );
-            for node in &active {
-                let below = match &domain {
-                    Some(domain) => self.is_strict_descendant(node, domain),
-                    None => true,
-                };
-                if below {
-                    exiting.insert(node.clone());
-                }
-            }
-            domains.push(domain);
+            exiting.extend(self.exit_set(&active, &domain));
+            // A domain that exits its own source re-enters it from its parent.
+            domains.push(if domain.exits_source {
+                self.parent_of(&selection.source)
+            } else {
+                domain.node
+            });
         }
 
         self.record_history(&before, &exiting, &mut state.history);
@@ -1116,7 +1190,13 @@ where
         let mut handled_done: BTreeSet<S> = BTreeSet::new();
 
         for _ in 0..MAX_MICRO_STEPS {
-            let transient = self.select(&state.configuration, &state.context, event, true);
+            let transient = self.select(
+                &state.configuration,
+                &state.history,
+                &state.context,
+                event,
+                true,
+            );
             if !transient.is_empty() {
                 self.apply(
                     state,
@@ -1147,7 +1227,13 @@ where
             let Some(raised) = out.internal.pop_front() else {
                 break;
             };
-            let selections = self.select(&state.configuration, &state.context, &raised, false);
+            let selections = self.select(
+                &state.configuration,
+                &state.history,
+                &state.context,
+                &raised,
+                false,
+            );
             if !selections.is_empty() {
                 self.apply(
                     state,
@@ -1220,7 +1306,7 @@ where
             return false;
         }
         !self
-            .select(&config, &state.context, event, false)
+            .select(&config, &state.history, &state.context, event, false)
             .is_empty()
     }
 
@@ -1344,6 +1430,11 @@ where
         let mut enq = ActionQueue::new();
         let mut timers = Vec::new();
         let mut internal = VecDeque::new();
+        // A finished machine takes no more transitions, as a done XState
+        // actor ignores every later event.
+        if was_done {
+            return self.outcome(working, enq, timers, internal, false, true);
+        }
         let mut entered_log = Vec::new();
         let transitioned = {
             let mut out = Outbox {
@@ -1353,7 +1444,13 @@ where
                 entered_log: &mut entered_log,
                 track_entered: O::ENABLED,
             };
-            let selections = self.select(&working.configuration, &working.context, event, false);
+            let selections = self.select(
+                &working.configuration,
+                &working.history,
+                &working.context,
+                event,
+                false,
+            );
             let taken = !selections.is_empty();
             if taken {
                 self.apply(
@@ -1482,6 +1579,11 @@ where
         let mut enq = ActionQueue::new();
         let mut timers = Vec::new();
         let mut internal = VecDeque::new();
+        // A finished machine takes no more transitions, as a done XState
+        // actor ignores every later event.
+        if was_done {
+            return self.outcome(working, enq, timers, internal, false, true);
+        }
         let mut entered_log = Vec::new();
         let transitioned = {
             let mut out = Outbox {

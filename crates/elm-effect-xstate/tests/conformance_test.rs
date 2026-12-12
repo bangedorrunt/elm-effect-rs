@@ -897,6 +897,24 @@ const FEATURES: &[Feature] = &[
         cases: &["same_parent_substate_action_isolation"],
     },
     Feature {
+        name: "parallel_transition_scope",
+        fixture: "parallel.json",
+        cases: &[
+            "parallel_source_targeting_its_own_region_leaves_the_siblings",
+            "reentering_inside_a_region_keeps_the_sibling_regions",
+            "an_ancestor_transition_still_fires_for_a_region_without_one",
+            "a_region_leaf_targeting_its_parallel_state_resets_every_region",
+        ],
+    },
+    Feature {
+        name: "final_top_level_compound_is_not_the_root",
+        fixture: "final_states.json",
+        cases: &[
+            "a_top_level_compound_reaching_its_final_child_is_not_done",
+            "a_completed_top_level_compound_does_not_end_the_machine",
+        ],
+    },
+    Feature {
         name: "parallel_root_cross_region",
         fixture: "parallel.json",
         cases: &["parallel_root_cross_region_preserves_source"],
@@ -1118,13 +1136,17 @@ fn upstream_derived_vectors_cite_the_pinned_source() {
         for (case, source) in fixture_sources(fixture) {
             if let Some(source) = source {
                 sourced += 1;
+                // beta.1 is the original corpus; a case whose answer changed
+                // upstream since then cites the commit pinned in
+                // docs/parity/upstream.toml and the source that decides it.
                 assert!(
-                    source.starts_with("xstate@6.0.0-beta.1 commit d56483f"),
+                    source.starts_with("xstate@6.0.0-beta.1 commit d56483f")
+                        || source.starts_with("xstate@6.0.0-beta.12 commit 801fd71"),
                     "case '{case}' cites an unpinned source: {source}"
                 );
                 assert!(
-                    source.contains("packages/core/test/"),
-                    "case '{case}' does not name its upstream test file: {source}"
+                    source.contains("packages/core/"),
+                    "case '{case}' does not name its upstream file: {source}"
                 );
             }
         }

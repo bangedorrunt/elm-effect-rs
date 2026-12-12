@@ -207,8 +207,8 @@
 },
 {
   "name": "cross_region_transition_keeps_the_source_region",
-  "description": "Upstream parallelConformance: a transition targeting another region leaves the source leaf in place",
-  "source": "xstate@6.0.0-beta.1 commit d56483f packages/core/test/parallelConformance.test.ts: sibling region events should still be handled after a cross-region transition",
+  "description": "A transition targeting another region exits and re-enters the parallel state; on the second NEXT both regions select, their exit sets overlap, and the earlier region's transition wins, so V3 stays at its initial state",
+  "source": "xstate@6.0.0-beta.12 commit 801fd71 packages/core/src/stateUtils.ts: getTransitionDomain and removeConflictingTransitions (beta.1 commit d56483f packages/core/test/parallelConformance.test.ts kept the source region and took both transitions; that test is gone upstream)",
   "machine": {
     "initial": "Root",
     "context": {
@@ -270,7 +270,7 @@
     "final_states": [
       "V1X",
       "V2Shown",
-      "V3Shown"
+      "V3Hidden"
     ],
     "trace": []
   }
@@ -1695,6 +1695,321 @@
       "enter_a1",
       "enter_b",
       "enter_b2"
+    ]
+  }
+},
+{
+  "name": "parallel_source_targeting_its_own_region_leaves_the_siblings",
+  "description": "A parallel state's transition to a leaf of one region, without reenter, exits only that region's leaf; the other region keeps its state",
+  "source": "xstate@6.0.0-beta.12 commit 801fd71 packages/core/src/stateUtils.ts: getTransitionDomain narrows a parallel source to the targeted region (narrowParallelDomain)",
+  "machine": {
+    "initial": "P",
+    "context": {
+      "log": []
+    },
+    "states": {
+      "P": {
+        "type": "parallel",
+        "on": {
+          "GO": {
+            "target": "A2"
+          }
+        }
+      },
+      "A": {
+        "type": "compound",
+        "initial": "A1",
+        "parent": "P",
+        "exit": [
+          "out_a"
+        ]
+      },
+      "A1": {
+        "parent": "A",
+        "exit": [
+          "out_a1"
+        ]
+      },
+      "A2": {
+        "parent": "A",
+        "entry": [
+          "in_a2"
+        ]
+      },
+      "B": {
+        "type": "compound",
+        "initial": "B1",
+        "parent": "P",
+        "exit": [
+          "out_b"
+        ]
+      },
+      "B1": {
+        "parent": "B",
+        "on": {
+          "MOVE": "B2"
+        }
+      },
+      "B2": {
+        "parent": "B",
+        "exit": [
+          "out_b2"
+        ]
+      }
+    }
+  },
+  "events": [
+    {
+      "type": "MOVE"
+    },
+    {
+      "type": "GO"
+    }
+  ],
+  "expected": {
+    "final_state": "A2",
+    "final_states": [
+      "A2",
+      "B2"
+    ],
+    "trace": [
+      "out_a1",
+      "in_a2"
+    ]
+  }
+},
+{
+  "name": "reentering_inside_a_region_keeps_the_sibling_regions",
+  "description": "A reentering transition whose target stays inside its region exits and re-enters only that region; the sibling region is untouched",
+  "source": "xstate@6.0.0-beta.12 commit 801fd71 packages/core/src/stateUtils.ts: getTransitionDomain uses the source as the domain for a reentering transition into its own subtree",
+  "machine": {
+    "initial": "P",
+    "context": {
+      "log": []
+    },
+    "states": {
+      "P": {
+        "type": "parallel"
+      },
+      "A": {
+        "type": "compound",
+        "initial": "A1",
+        "parent": "P",
+        "on": {
+          "RESET": {
+            "target": "A1",
+            "reenter": true
+          }
+        },
+        "entry": [
+          "in_a"
+        ],
+        "exit": [
+          "out_a"
+        ]
+      },
+      "A1": {
+        "parent": "A",
+        "entry": [
+          "in_a1"
+        ],
+        "on": {
+          "NEXT": "A2"
+        }
+      },
+      "A2": {
+        "parent": "A",
+        "exit": [
+          "out_a2"
+        ]
+      },
+      "B": {
+        "type": "compound",
+        "initial": "B1",
+        "parent": "P",
+        "exit": [
+          "out_b"
+        ]
+      },
+      "B1": {
+        "parent": "B",
+        "on": {
+          "NEXT": "B2"
+        }
+      },
+      "B2": {
+        "parent": "B",
+        "exit": [
+          "out_b2"
+        ]
+      }
+    }
+  },
+  "events": [
+    {
+      "type": "NEXT"
+    },
+    {
+      "type": "RESET"
+    }
+  ],
+  "expected": {
+    "final_state": "A1",
+    "final_states": [
+      "A1",
+      "B2"
+    ],
+    "trace": [
+      "in_a",
+      "in_a1",
+      "out_a2",
+      "out_a",
+      "in_a",
+      "in_a1"
+    ]
+  }
+},
+{
+  "name": "an_ancestor_transition_still_fires_for_a_region_without_one",
+  "description": "One region takes its own GO transition; the other region has none, so the parallel state's targetless GO transition is selected for it and both run",
+  "source": "xstate@6.0.0-beta.12 commit 801fd71 packages/core/src/stateUtils.ts: selectTransitions picks a transition per active leaf, removeConflictingTransitions drops one only when exit sets meet",
+  "machine": {
+    "initial": "P",
+    "context": {
+      "log": []
+    },
+    "states": {
+      "P": {
+        "type": "parallel",
+        "on": {
+          "GO": {
+            "actions": [
+              "p_go"
+            ]
+          }
+        }
+      },
+      "A": {
+        "type": "compound",
+        "initial": "A1",
+        "parent": "P"
+      },
+      "A1": {
+        "parent": "A",
+        "on": {
+          "GO": {
+            "target": "A2",
+            "actions": [
+              "a_go"
+            ]
+          }
+        }
+      },
+      "A2": {
+        "parent": "A"
+      },
+      "B": {
+        "type": "compound",
+        "initial": "B1",
+        "parent": "P"
+      },
+      "B1": {
+        "parent": "B"
+      },
+      "B2": {
+        "parent": "B"
+      }
+    }
+  },
+  "events": [
+    {
+      "type": "GO"
+    }
+  ],
+  "expected": {
+    "final_state": "A2",
+    "final_states": [
+      "A2",
+      "B1"
+    ],
+    "trace": [
+      "a_go",
+      "p_go"
+    ]
+  }
+},
+{
+  "name": "a_region_leaf_targeting_its_parallel_state_resets_every_region",
+  "description": "A transition from a region's leaf to the enclosing parallel state takes the nearest compound ancestor as its domain, so the parallel state is exited and every region starts over",
+  "source": "xstate@6.0.0-beta.12 commit 801fd71 packages/core/src/stateUtils.ts: getTransitionDomain moves a domain that crosses parallel regions up to the nearest compound ancestor",
+  "machine": {
+    "initial": "Top",
+    "context": {
+      "log": []
+    },
+    "states": {
+      "Top": {
+        "type": "compound",
+        "initial": "P"
+      },
+      "P": {
+        "type": "parallel",
+        "parent": "Top",
+        "entry": [
+          "in_p"
+        ],
+        "exit": [
+          "out_p"
+        ]
+      },
+      "A": {
+        "type": "compound",
+        "initial": "A1",
+        "parent": "P"
+      },
+      "A1": {
+        "parent": "A",
+        "on": {
+          "OUT": "P"
+        }
+      },
+      "A2": {
+        "parent": "A"
+      },
+      "B": {
+        "type": "compound",
+        "initial": "B1",
+        "parent": "P"
+      },
+      "B1": {
+        "parent": "B",
+        "on": {
+          "MOVE": "B2"
+        }
+      },
+      "B2": {
+        "parent": "B"
+      }
+    }
+  },
+  "events": [
+    {
+      "type": "MOVE"
+    },
+    {
+      "type": "OUT"
+    }
+  ],
+  "expected": {
+    "final_state": "A1",
+    "final_states": [
+      "A1",
+      "B1"
+    ],
+    "trace": [
+      "in_p",
+      "out_p",
+      "in_p"
     ]
   }
 }
