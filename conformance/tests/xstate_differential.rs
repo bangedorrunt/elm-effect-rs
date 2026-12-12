@@ -502,3 +502,332 @@ fn tally() -> &'static Mutex<std::collections::BTreeMap<&'static str, usize>> {
         OnceLock::new();
     TALLY.get_or_init(Default::default)
 }
+
+/// The same run on plusthree (crates.io, pinned to XState 6.0.0-beta.3), with
+/// the machine translated to MachineJSON. Plain actions become registry
+/// effects so the trace is the effect order; `assign:count+=1` and
+/// `count < n` become a registry action and guard.
+fn plusthree(machine: &Value, events: &[Value]) -> Value {
+    use plusthree_core::{Effect, Effects, Machine};
+    use plusthree_json::{FromJson, Json, JsonEvent, Registry};
+
+    let states = machine["states"].as_object().cloned().unwrap_or_default();
+    let names = std::cell::RefCell::new(Vec::<String>::new());
+    let mut registry = Registry::<Json>::new()
+        .action("inc", |a, _| {
+            let n = a.context().get("count").as_u64().unwrap_or(0);
+            Ok(Some(vec![("count".into(), Some(json!(n + 1)))]))
+        })
+        .guard("count_lt", |a| {
+            let n = a.context().get("count").as_u64().unwrap_or(0);
+            Ok(n < a.param("n").as_u64().unwrap_or(0))
+        });
+    let action = |name: &str| -> Value {
+        if name.starts_with("assign:") {
+            return json!({ "type": "inc" });
+        }
+        let mut names = names.borrow_mut();
+        if !names.iter().any(|n| n == name) {
+            names.push(name.to_owned());
+        }
+        json!({ "type": name })
+    };
+    let actions = |list: &Value| -> Value {
+        Value::Array(
+            list.as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(action)
+                .collect(),
+        )
+    };
+    let target = |t: &str| json!(format!("#{t}"));
+    let rule = |r: &Value| -> Value {
+        let mut out = Map::new();
+        if let Some(t) = r["target"].as_str() {
+            out.insert("target".into(), target(t));
+        }
+        if r["reenter"] == json!(true) {
+            out.insert("reenter".into(), json!(true));
+        }
+        if let Some(g) = r["guard"].as_str() {
+            let n: u64 = g
+                .strip_prefix("count < ")
+                .and_then(|n| n.parse().ok())
+                .expect("generated guards are `count < n`");
+            out.insert(
+                "guard".into(),
+                json!({ "type": "count_lt", "params": { "n": n } }),
+            );
+        }
+        out.insert("actions".into(), actions(&r["actions"]));
+        Value::Object(out)
+    };
+    // Build nodes bottom-up from the flat map, keeping document order.
+    fn node(
+        name: &str,
+        states: &Map<String, Value>,
+        rule: &dyn Fn(&Value) -> Value,
+        actions: &dyn Fn(&Value) -> Value,
+    ) -> Value {
+        let raw = &states[name];
+        let mut out = Map::new();
+        out.insert("id".into(), json!(name));
+        match raw["type"].as_str() {
+            Some("history") => {
+                out.insert("type".into(), json!("history"));
+                out.insert("history".into(), raw["history"].clone());
+                if let Some(t) = raw["target"].as_str() {
+                    out.insert("target".into(), json!(format!("#{t}")));
+                }
+                return Value::Object(out);
+            }
+            Some(kind @ ("parallel" | "final")) => {
+                out.insert("type".into(), json!(kind));
+            }
+            _ => {}
+        }
+        if let Some(initial) = raw["initial"].as_str() {
+            out.insert("initial".into(), json!(initial));
+        }
+        out.insert("entry".into(), actions(&raw["entry"]));
+        out.insert("exit".into(), actions(&raw["exit"]));
+        let children: Map<String, Value> = states
+            .iter()
+            .filter(|(_, n)| n["parent"].as_str() == Some(name))
+            .map(|(child, _)| (child.clone(), node(child, states, rule, actions)))
+            .collect();
+        if !children.is_empty() {
+            out.insert("states".into(), Value::Object(children));
+        }
+        if let Some(on) = raw["on"].as_object() {
+            let on: Map<String, Value> = on
+                .iter()
+                .map(|(event, rules)| {
+                    let list = rules.as_array().into_iter().flatten().map(rule);
+                    (event.clone(), Value::Array(list.collect()))
+                })
+                .collect();
+            out.insert("on".into(), Value::Object(on));
+        }
+        if let Some(always) = raw["always"].as_array() {
+            out.insert(
+                "always".into(),
+                Value::Array(always.iter().map(rule).collect()),
+            );
+        }
+        Value::Object(out)
+    }
+    let top: Map<String, Value> = states
+        .iter()
+        .filter(|(_, n)| n["parent"].is_null())
+        .map(|(name, _)| (name.clone(), node(name, &states, &rule, &actions)))
+        .collect();
+    let definition = json!({
+        "id": "generated",
+        "initial": machine["initial"],
+        "context": machine["context"],
+        "states": top,
+    });
+    for name in names.into_inner() {
+        registry = registry.effect(name);
+    }
+    let built = Machine::<Json>::from_json(&definition, &registry);
+    let machine = match built {
+        Ok(machine) => machine,
+        Err(error) => return json!({ "error": format!("load: {error:?}") }),
+    };
+    let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut trace = Vec::new();
+        let mut record = |fx: &mut Effects<Json>| {
+            for effect in fx.drain() {
+                if let Effect::Action(a) = effect {
+                    trace.push(a.name);
+                }
+            }
+        };
+        let mut fx = Effects::new();
+        let mut snap = match machine.initial(None, &mut fx) {
+            Ok(snap) => snap,
+            Err(error) => return json!({ "error": format!("initial: {error:?}") }),
+        };
+        record(&mut fx);
+        for event in events {
+            let ty = event["type"].as_str().expect("events have a type");
+            machine.step(&mut snap, JsonEvent::named(ty), &mut fx);
+            record(&mut fx);
+        }
+        fn leaves(value: &plusthree_core::StateValue<'_>, out: &mut BTreeSet<String>) {
+            match value {
+                plusthree_core::StateValue::Leaf(k) => {
+                    out.insert((*k).to_owned());
+                }
+                plusthree_core::StateValue::Map(entries) => {
+                    for (k, v) in entries {
+                        match v {
+                            plusthree_core::StateValue::Map(m) if m.is_empty() => {
+                                out.insert((*k).to_owned());
+                            }
+                            _ => leaves(v, out),
+                        }
+                    }
+                }
+            }
+        }
+        let mut active = BTreeSet::new();
+        leaves(&snap.value(machine.def()), &mut active);
+        let status = snap.status();
+        if status == plusthree_core::Status::Error {
+            return json!({ "error": "status error" });
+        }
+        json!({
+            "leaves": active,
+            "done": status == plusthree_core::Status::Done,
+            "context": Value::Object(snap.context().0.clone()),
+            "trace": trace,
+        })
+    }));
+    run.unwrap_or_else(|_| json!({ "error": "plusthree panicked" }))
+}
+
+/// Our engine against plusthree on generated statecharts. Runs offline (no
+/// JavaScript). A difference must be one `known_plusthree` lists
+/// (docs/parity/conformance.md, plusthree section), or the test fails;
+/// `PLUSTHREE_KNOWN=fail` turns the list off. When the XState oracle is
+/// configured, every difference is also run on upstream and the tally says
+/// which engine upstream agrees with.
+#[tear_pbt::test(runs = 300)]
+fn generated_statecharts_agree_with_plusthree() {
+    property(plan(), |cx, plan| {
+        let machine = machine(&plan);
+        let events = events(&plan);
+        let theirs = plusthree(&machine, &events);
+        // A machine plusthree rejects says nothing about runtime behaviour.
+        cx.filter(theirs.get("error").is_none());
+        let ours = ours(&machine, &events);
+        if ours == theirs {
+            *p3_tally()
+                .lock()
+                .unwrap()
+                .entry("agree".into())
+                .or_default() += 1;
+            return;
+        }
+        let side = oracle().map(|o| {
+            let upstream = upstream(o, &machine, &events);
+            if upstream == ours {
+                "xstate agrees with ours"
+            } else if upstream == theirs {
+                "xstate agrees with plusthree"
+            } else {
+                "xstate differs from both"
+            }
+        });
+        if let Some(known) = known_plusthree(&machine, &ours, &theirs) {
+            cx.collect(format!("known: {known}"));
+            let mut tally = p3_tally().lock().unwrap();
+            *tally.entry(known.into()).or_default() += 1;
+            if let Some(side) = side {
+                *tally.entry(format!("{known} ({side})")).or_default() += 1;
+            }
+            return;
+        }
+        assert_eq!(
+            ours,
+            theirs,
+            "elm-effect-xstate and plusthree disagree ({})\n{}",
+            side.unwrap_or("no xstate oracle"),
+            json!({ "machine": machine, "events": events })
+        );
+    })
+    .check();
+    eprintln!("plusthree differential: {:?}", p3_tally().lock().unwrap());
+}
+
+/// Known differences between our engine and plusthree 0.1.9 (which follows
+/// XState 6.0.0-beta.3). P1 to P4 are plusthree's (upstream beta.12 agrees
+/// with us); X8 and X9 are ours (plusthree agrees with upstream).
+fn known_plusthree(machine: &Value, ours: &Value, theirs: &Value) -> Option<&'static str> {
+    if std::env::var("PLUSTHREE_KNOWN").is_ok_and(|v| v == "fail") {
+        return None;
+    }
+    let kind = |n: &str| {
+        machine["states"][n]["type"]
+            .as_str()
+            .unwrap_or("atomic")
+            .to_owned()
+    };
+    // P1: plusthree re-runs the entry actions of a state that stays active
+    // (a non-reentering transition whose target is the source's region or
+    // the source's own ancestor under a parallel state), with no exit.
+    let entered_twice = |run: &Value| {
+        let mut active = BTreeSet::new();
+        run["trace"].as_array().into_iter().flatten().any(|a| {
+            let a = a.as_str().unwrap_or_default();
+            if let Some(s) = a.strip_prefix("in:") {
+                !active.insert(s.to_owned())
+            } else {
+                if let Some(s) = a.strip_prefix("out:") {
+                    active.remove(s);
+                }
+                false
+            }
+        })
+    };
+    if entered_twice(theirs) && !entered_twice(ours) {
+        return Some("p1-entry-without-exit");
+    }
+    let ts = transitions(machine);
+    // X8 (ours): plusthree, like upstream, takes transitions on final states.
+    if ts.iter().any(|(s, _, _, _)| kind(s) == "final") {
+        return Some("x8-transition-on-final-state");
+    }
+    // P2: a parallel state targeting itself without `reenter` is a no-op in
+    // plusthree; upstream and we exit and re-enter its regions.
+    if ts
+        .iter()
+        .any(|(s, t, re, _)| !re && kind(s) == "parallel" && t.as_deref() == Some(s.as_str()))
+    {
+        return Some("p2-parallel-self-target");
+    }
+    // P3: plusthree drops an ancestor's transition whenever a descendant
+    // takes one for the same event (beta.3 selection); upstream and we keep
+    // it unless their exit sets meet.
+    let under_parallel = |n: &str| ancestors(machine, n).iter().any(|a| kind(a) == "parallel");
+    if ts.iter().any(|(a, _, _, ea)| {
+        under_parallel(a)
+            && ts
+                .iter()
+                .any(|(d, _, _, ed)| ed == ea && d != a && ancestors(machine, d).contains(a))
+    }) {
+        return Some("p3-ancestor-transition-dropped");
+    }
+    // P4: a transition that leaves its parallel region keeps the parallel
+    // state (and the source region) in plusthree, as beta.1 did; beta.12 and
+    // we exit and re-enter the parallel state (X1, fixed on our side).
+    if ts.iter().any(|(s, t, _, _)| {
+        let Some(t) = t.as_deref() else { return false };
+        let up = ancestors(machine, s);
+        up.windows(2).any(|w| {
+            let (region, parallel) = (&w[0], &w[1]);
+            kind(parallel) == "parallel" && t != region && !ancestors(machine, t).contains(region)
+        })
+    }) {
+        return Some("p4-region-leaving-transition-keeps-parallel");
+    }
+    let assigning = assigning_transitions(machine);
+    if assigning.iter().enumerate().any(|(i, (a, ea))| {
+        assigning[i + 1..]
+            .iter()
+            .any(|(b, eb)| ea == eb && (under_parallel(a) || under_parallel(b)))
+    }) {
+        return Some("x9-parallel-context-patches");
+    }
+    None
+}
+
+fn p3_tally() -> &'static Mutex<std::collections::BTreeMap<String, usize>> {
+    static TALLY: OnceLock<Mutex<std::collections::BTreeMap<String, usize>>> = OnceLock::new();
+    TALLY.get_or_init(Default::default)
+}

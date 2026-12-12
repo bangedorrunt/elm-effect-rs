@@ -380,6 +380,8 @@ dependencies = [
  "elm-effect",
  "elm-effect-journal",
  "elm-effect-xstate",
+ "plusthree-core",
+ "plusthree-json",
  "serde",
  "serde_json",
  "spock_trace",
@@ -524,6 +526,8 @@ checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
 dependencies = [
  "equivalent",
  "hashbrown 0.17.2",
+ "serde",
+ "serde_core",
 ]
 
 [[package]]
@@ -638,6 +642,45 @@ name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
+
+[[package]]
+name = "plusthree-core"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8472a53d8e9a6bd3339eab3e50dcaafe016dca9890dd5a09537f982d2cd80a83"
+dependencies = [
+ "plusthree-ir",
+]
+
+[[package]]
+name = "plusthree-ir"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b2e519ac3da461720be9bd59b41d81708cd149f709ac0b94f5c09570bb0972cf"
+
+[[package]]
+name = "plusthree-json"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8cf3eb109a6bc185a0d608d7b12b510d3349920d89c3a99a8aea31cc1b57fb5d"
+dependencies = [
+ "indexmap",
+ "plusthree-core",
+ "plusthree-ir",
+ "plusthree-system",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "plusthree-system"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5bfcf283c9e4adb997b56267b5a19b86fd8074b0a362a8684541fbd27b44fb7c"
+dependencies = [
+ "plusthree-core",
+ "plusthree-ir",
+]
 
 [[package]]
 name = "postcard"
@@ -826,6 +869,8 @@ version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
+ "foldhash",
+ "indexmap",
  "itoa",
  "memchr",
  "serde",

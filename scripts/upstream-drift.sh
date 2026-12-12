@@ -16,7 +16,9 @@ for n in "${names[@]}"; do
   repo="$(field "$n" repo | tr -d '"')"
   pin="$(field "$n" commit | tr -d '"')"
   watch="$(field "$n" watch | tr -d '[],"')"
-  git clone -q --filter=blob:none "$repo" "$work/$n"
+  if ! git clone -q --filter=blob:none "$repo" "$work/$n"; then
+    echo "$n: could not clone $repo"; drift=1; continue
+  fi
   head="$(git -C "$work/$n" rev-parse HEAD)"
   if [ "$head" = "$pin" ]; then echo "$n: at pin ${pin:0:7}"; continue; fi
   echo "$n: pin ${pin:0:7} -> head ${head:0:7}"

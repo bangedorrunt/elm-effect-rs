@@ -29,3 +29,7 @@ tear-pbt = { git = "https://github.com/anomalyco/tear", rev = "e8c9fd336f85c8927
 elm-effect-xstate = { path = "../crates/elm-effect-xstate" }
 elm-effect = { path = "../crates/elm-effect" }
 spock_trace = "0.16"
+# plusthree, the Rust XState 6 port elm-effect-xstate also draws on, as a
+# third engine in the statechart differential (docs/parity/upstream.toml).
+plusthree-core = "=0.1.9"
+plusthree-json = "=0.1.9"

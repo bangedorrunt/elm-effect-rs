@@ -27,6 +27,16 @@ checked = "2026-12-12"
 watch = ["packages/effect/src/Schedule.ts", "packages/effect/src/Effect.ts", "packages/effect/src/Cause.ts", "packages/effect/src/Exit.ts", "packages/effect/src/Scope.ts"]
 evidence = ["conformance/tests/effect_schedule.rs", "conformance/effect/oracle.ts", "docs/parity/law_matrix.toml", "docs/parity/kernel-envelope.md"]
 
+[plusthree]
+# The Rust port of XState 6 that ADR-0008 draws on. Its git host is not
+# reachable from every sandbox; the differential uses the crates.io release.
+repo = "https://tangled.org/rockorager.dev/plusthree"
+commit = "061d6168fd5fff6950061433a9e42709cd1a2064"
+version = "plusthree@0.1.9 (crates.io; follows xstate@6.0.0-beta.3)"
+checked = "2026-12-12"
+watch = ["crates", "DEVIATIONS.md"]
+evidence = ["conformance/tests/xstate_differential.rs", "conformance/Cargo.toml", "docs/decisions/0008-*"]
+
 [tear]
 repo = "https://github.com/anomalyco/tear"
 commit = "e8c9fd336f85c892714818a180f191b2e4f6d444"

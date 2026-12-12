@@ -116,6 +116,37 @@ pinned commit). Behaviour that changed for existing machines:
 Each has a matching branch in `known` in the differential;
 `XSTATE_KNOWN=fail` makes them fail again.
 
+## plusthree (third statechart engine)
+
+plusthree is the Rust port of XState 6 that ADR-0008 draws on (compiled
+topology, timer tokens, netting, dead letters, the `statechart!` macro). It
+follows XState 6.0.0-beta.3, so it is a second opinion, not the reference:
+where it and upstream beta.12 disagree, beta.12 wins. Pin:
+`docs/parity/upstream.toml` (`[plusthree]`, crates.io 0.1.9). Its git host
+(tangled.org) refused connections from the sandbox this was built in, so the
+differential uses the published crates, and `upstream-drift.sh` reports a
+failed clone instead of stopping.
+
+Evidence: `generated_statecharts_agree_with_plusthree` in
+`conformance/tests/xstate_differential.rs` runs the same generated machines
+on plusthree (translated to MachineJSON, `plusthree-json`) and on our engine.
+It needs no JavaScript, so it runs in every `cargo test`. With the XState
+oracle configured, every difference is also run on upstream and the tally
+says which engine upstream agrees with. About 98% of runs agree outright.
+`PLUSTHREE_KNOWN=fail` turns the list below off.
+
+| Id | Case | plusthree 0.1.9 | Ours and upstream beta.12 |
+|---|---|---|---|
+| P1 | A non-reentering transition whose target stays active (a region, or the source's ancestor under a parallel state) | Runs the target's entry actions again without exiting it | Exit and entry stay paired |
+| P2 | A parallel state targeting itself without `reenter` | Nothing happens | Its regions are exited and re-entered |
+| P3 | An ancestor's transition under a parallel state, when a descendant takes one for the same event | The ancestor's transition is dropped (beta.3 selection) | Kept unless the exit sets meet |
+| P4 | A transition that leaves its parallel region | The parallel state and the source region stay (beta.1 behaviour) | The parallel state is exited and re-entered (X1) |
+| X8 | Transitions declared on a final state | Taken, as upstream does | Ours never takes them |
+| X9 | Two context updates in one microstep | Patches as upstream | Ours applies both |
+
+Labels name the first pattern found in the machine, so a run labelled P3 or
+P4 can occasionally owe its difference to X9.
+
 ## Effect (elm-effect `Schedule`, `retry`, `repeat`)
 
 Upstream: `Effect-TS/effect` `packages/effect` (effect@4.2.1) at the commit
