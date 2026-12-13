@@ -144,7 +144,7 @@ fn ensuring_runs_on_success() {
 }
 
 #[test]
-fn on_error_runs_only_on_a_typed_failure() {
+fn on_error_runs_on_a_typed_failure() {
     // Effect.fail("body failure").pipe(Effect.onError(sync), Effect.exit)
     // === Exit.fail("body failure") with the finalizer having run.
     let calls = std::sync::Arc::new(std::sync::Mutex::new(0u32));
@@ -173,23 +173,27 @@ fn on_error_does_not_run_on_success() {
 }
 
 #[test]
-fn on_error_does_not_run_on_a_defect() {
-    // A defect is not a typed failure: onError must leave it alone.
-    let calls = std::sync::Arc::new(std::sync::Mutex::new(0u32));
-    let seen = calls.clone();
-    let effect: Effect<u32, String, ()> =
-        Effect::<u32, String>::die(elm_effect::Defect::new("boom")).on_error(move || {
+fn on_error_runs_on_a_defect_and_an_interrupt() {
+    // Effect 4 builds onError on onExit with exitFilterCause: every failure
+    // exit fires it, and the cause passes through unchanged.
+    for effect in [
+        Effect::<u32, String>::die(elm_effect::Defect::new("boom")),
+        Effect::<u32, String>::interrupt(),
+    ] {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(0u32));
+        let seen = calls.clone();
+        let effect = effect.on_error(move || {
             *seen.lock().unwrap() += 1;
         });
-    match run(effect) {
-        Exit::Failure(cause) => assert!(!cause.defects().is_empty(), "the defect survives"),
-        Exit::Success(_) => panic!("expected the defect"),
+        match run(effect) {
+            Exit::Failure(cause) => assert!(
+                !cause.defects().is_empty() || cause.is_interrupted(),
+                "the cause survives"
+            ),
+            Exit::Success(_) => panic!("expected the failure"),
+        }
+        assert_eq!(*calls.lock().unwrap(), 1, "onError fires on every failure");
     }
-    assert_eq!(
-        *calls.lock().unwrap(),
-        0,
-        "onError must not fire on a defect"
-    );
 }
 
 #[test]

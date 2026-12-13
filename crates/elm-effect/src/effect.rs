@@ -1618,16 +1618,17 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
         succeed_with
     }
 
-    /// `Effect.onError` in Effect 4: run `finalizer` only on a clean typed
-    /// `Fail`, then re-raise that failure unchanged. Defects and interrupts
-    /// pass through untouched (the same fire condition as [`catch`]).
+    /// `Effect.onError` in Effect 4: run `finalizer` when the effect fails for
+    /// any reason (a typed failure, a defect or an interrupt), then pass the
+    /// cause through unchanged. Effect 4 builds it on `onExit` with
+    /// `exitFilterCause`, so every failure exit fires it; a success does not.
     pub fn on_error<F>(self, finalizer: F) -> Self
     where
         F: FnOnce() + Send + 'static,
     {
-        self.catch(move |e| {
+        self.fold_e(Effect::succeed, move |cause| {
             finalizer();
-            Effect::fail(e)
+            Effect::fail_with(cause)
         })
     }
 
@@ -2188,23 +2189,32 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
         })
     }
 
-    /// Handle the typed error channel. Fires only on a clean single `Fail`;
-    /// `Die`, `Interrupt`, and mixed causes pass through untouched.
+    /// Handle the typed error channel, as Effect 4's `catch`
+    /// (`findRecoverableError`): the handler gets the cause's first `Fail`,
+    /// even beside other failures or an interrupt. A cause with a `Die` is
+    /// not recoverable and passes through; so does a cause with no `Fail`.
+    ///
+    /// One difference: Effect 4 also turns every `Fail` of a cause that has a
+    /// `Die` into a `Die` on the way out. That needs the error rendered as a
+    /// defect, which `E` cannot promise here, so the `Fail` stays typed.
     pub fn catch<F>(self, on_fail: F) -> Self
     where
         F: FnOnce(E) -> Self + Send + 'static,
     {
-        self.fold_e(Effect::succeed, move |cause| {
-            match cause.reasons.as_slice() {
-                [Reason::Fail(_)] => {
-                    let mut reasons = cause.reasons;
-                    let e = match reasons.pop() {
-                        Some(Reason::Fail(e)) => e,
-                        _ => unreachable!(),
-                    };
-                    on_fail(e)
-                }
-                _ => Effect::fail_with(cause),
+        self.fold_e(Effect::succeed, move |mut cause| {
+            if cause.has_dies() {
+                return Effect::fail_with(cause);
+            }
+            match cause
+                .reasons
+                .iter()
+                .position(|r| matches!(r, Reason::Fail(_)))
+            {
+                Some(i) => match cause.reasons.swap_remove(i) {
+                    Reason::Fail(e) => on_fail(e),
+                    _ => unreachable!("position found a Fail"),
+                },
+                None => Effect::fail_with(cause),
             }
         })
     }
@@ -2315,15 +2325,15 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
         })
     }
 
-    /// Handle defects. Fires only when the cause carries defects and no
-    /// typed failure or interruption; those pass through untouched.
+    /// Handle defects, as Effect 4's `catchDefect` (`findDefect`): fires
+    /// whenever the cause has a `Die`, beside failures or interrupts or not,
+    /// and hands over every defect in order (Effect 4 hands over the first).
     pub fn catch_defect<F>(self, on_defects: F) -> Self
     where
         F: FnOnce(Vec<Defect>) -> Self + Send + 'static,
     {
         self.fold_e(Effect::succeed, move |cause| {
-            let has_fail = cause.failure().is_some();
-            if !has_fail && !cause.is_interrupted() && !cause.defects().is_empty() {
+            if cause.has_dies() {
                 let defects = cause.reasons.into_iter().filter_map(|r| match r {
                     Reason::Die(d) => Some(d),
                     _ => None,
@@ -2578,16 +2588,24 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
     {
         self.fold_e(
             move |a| Effect::succeed(Ok(a)),
-            move |cause| {
-                if matches!(cause.reasons.as_slice(), [Reason::Fail(_)]) {
-                    let mut reasons = cause.reasons;
-                    let e = match reasons.pop() {
-                        Some(Reason::Fail(e)) => e,
-                        _ => unreachable!(),
-                    };
-                    Effect::succeed(Err(e))
-                } else {
-                    Effect::die_like(cause, "result")
+            move |mut cause| {
+                // Effect 4's `findRecoverableError`: a cause with a `Die`
+                // re-raises with every `Fail` elected to a `Die`; otherwise
+                // the first `Fail` is the error, and a cause without one
+                // (interrupts only) re-raises unchanged.
+                if cause.has_dies() {
+                    return Effect::die_like(cause, "result");
+                }
+                match cause
+                    .reasons
+                    .iter()
+                    .position(|r| matches!(r, Reason::Fail(_)))
+                {
+                    Some(i) => match cause.reasons.swap_remove(i) {
+                        Reason::Fail(e) => Effect::succeed(Err(e)),
+                        _ => unreachable!("position found a Fail"),
+                    },
+                    None => Effect::die_like(cause, "result"),
                 }
             },
         )

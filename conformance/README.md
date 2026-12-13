@@ -42,3 +42,11 @@ git clone https://github.com/Effect-TS/effect /tmp/effect   # check out the pin
 EFFECT_SRC=/tmp/effect/packages/effect/src \
   cargo test --release --manifest-path conformance/Cargo.toml --test effect_schedule
 ```
+
+The Effect program differential (error handling and finalizers) needs the
+same setup; `EFFECT_KNOWN=fail` makes the known divergence (ED1) fail too:
+
+```bash
+EFFECT_SRC=/tmp/effect/packages/effect/src \
+  cargo test --release --manifest-path conformance/Cargo.toml --test effect_program
+```

@@ -150,7 +150,7 @@ says which engine upstream agrees with. About 98% of runs agree outright.
 Labels name the first pattern found in the machine, so a run labelled P3 or
 P4 can occasionally owe its difference to X9.
 
-## Effect (elm-effect `Schedule`, `retry`, `repeat`)
+## Effect (elm-effect `Schedule`, `retry`, `repeat`, error handling and finalizers)
 
 Upstream: `Effect-TS/effect` `packages/effect` (effect@4.2.1) at the commit
 pinned in `docs/parity/upstream.toml`.
@@ -185,6 +185,17 @@ Evidence:
   millisecond error in `spaced` is caught at once.
 - `crates/elm-effect/tests/schedule.rs`: regression tests for the two fixes
   below.
+- `conformance/tests/effect_program.rs`: tear-pbt generates small effect
+  programs, up to three deep, over `succeed`, `fail`, `die`, `interrupt`,
+  `map`, `flatMap`, `catch`, `catchCause`, `catchDefect`, `orElseSucceed`,
+  `mapError`, `ensuring`, `onExit`, `onError`, `onInterrupt`,
+  `acquireUseRelease` (with a release that may fail), `uninterruptible`,
+  `result` and `firstSuccessOf`, and runs each on ours and on Effect 4
+  (`conformance/effect/program.ts`, bun on the pinned source). The exit (every
+  `Fail`, `Die` and `Interrupt` reason, in order) and the trace of handlers
+  and finalizers that ran must agree. 500 programs per run in CI, several
+  2,000-program nightly runs clean apart from ED1; with the pre-fix
+  `effect.rs` it fails within a few dozen programs.
 
 ### Fixed
 
@@ -192,3 +203,13 @@ Evidence:
 |---|---|---|---|
 | E1 | The same `Schedule` value used for more than one `retry`, `repeat` or `to_step` | Counters were shared, so the second retry with `recurs(2)` ran once instead of three times | Every run starts from fresh state, as `Schedule.toStep` does upstream (`a_reused_policy_starts_fresh_on_every_run`) |
 | E2 | Waiting between `retry` and `repeat` attempts | Slept on the wall clock (`std::thread::sleep`) and ignored interrupts until the wait ended | Waits on the clock in scope, so a provided `TestClock` drives it, and an interrupt ends the wait (`retry_and_repeat_wait_on_the_provided_clock`, `an_interrupt_ends_a_retry_backoff`) |
+| E3 | `on_error` on a defect or an interrupt | Ran only on a typed failure | Runs on every failure exit, as `Effect.onError` does (`on_error_runs_on_a_defect_and_an_interrupt`) |
+| E4 | `catch` on a cause with more than one reason (two failing releases, a `Fail` beside an interrupt) | Passed the whole cause through uncaught | Catches the first `Fail` unless the cause holds a `Die`, as `findRecoverableError` does; `or_else_succeed`, `or_else`, `first_success_of` and the stream pulls built on it follow |
+| E5 | `catch_defect` on a cause holding a `Die` beside a `Fail` or an interrupt | Passed through uncaught | Fires on the first `Die` wherever it is, as `findDefect` does |
+| E6 | `result` on a cause with more than one reason | Treated as a defect | Gives `Err` of the first `Fail` unless the cause holds a `Die`, matching `Effect.result` |
+
+### Divergences
+
+| Id | Case | Upstream | Ours | Why |
+|---|---|---|---|---|
+| ED1 | A cause holding both a `Die` and a `Fail` (a release fails after a defect) | `causeElectDefects` turns every `Fail` into a `Die` when a finalizer's cause is merged in, so later `mapError`s skip it | The `Fail` stays typed, so a later `map_err` still maps it | Making a defect from an `E` needs a `Debug`/`Display` bound on every error type, a public API change; left for a decision |
