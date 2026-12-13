@@ -358,68 +358,19 @@ fn upstream(oracle: &Mutex<Oracle>, p: &P) -> Value {
     serde_json::from_str(&answer).expect("oracle answers JSON")
 }
 
-/// Known, documented differences from Effect 4 (docs/parity/conformance.md).
-/// `EFFECT_KNOWN=fail` turns them off.
-fn known(ours: &Value, theirs: &Value) -> Option<&'static str> {
-    if std::env::var("EFFECT_KNOWN").is_ok_and(|v| v == "fail") {
-        return None;
-    }
-    // ED1: a cause holding a `Die` and a `Fail` (a failing release after a
-    // defect). Effect 4 turns every `Fail` of such a cause into a `Die`
-    // (`causeElectDefects`) wherever a finalizer combines into it or a
-    // `catch` declines it, so later `mapError`s and merges see defects; ours
-    // keeps the `Fail` typed, as `E` has no rendering to make a defect from.
-    let reasons = |v: &Value, prefix: &str| {
-        v["exit"]["reasons"].as_array().is_some_and(|rs| {
-            rs.iter()
-                .any(|r| r.as_str().is_some_and(|r| r.starts_with(prefix)))
-        })
-    };
-    if reasons(ours, "die:")
-        && reasons(ours, "fail:")
-        && reasons(theirs, "die:")
-        && !reasons(theirs, "fail:")
-        && ours["trace"] == theirs["trace"]
-    {
-        return Some("ed1-defect-election");
-    }
-    // The same divergence seen later: once upstream elected the release's
-    // `Fail` to a `Die`, an outer `mapError` no longer touches it while ours
-    // still maps it (so our message carries the extra suffix), and a later
-    // `result` then turns ours into a defect too. Same shape, same order, and
-    // every one of our messages extends upstream's.
-    let elect = |r: &str| r.replacen("fail:", "die:", 1);
-    if let (Some(o), Some(t)) = (
-        ours["exit"]["reasons"].as_array(),
-        theirs["exit"]["reasons"].as_array(),
-    ) && o.len() == t.len()
-        && ours["trace"] == theirs["trace"]
-        && t.iter()
-            .any(|r| r.as_str().is_some_and(|r| r.starts_with("die:")))
-        && o.iter()
-            .zip(t)
-            .all(|(o, t)| match (o.as_str(), t.as_str()) {
-                (Some(o), Some(t)) => elect(o).starts_with(&elect(t)),
-                _ => false,
-            })
-    {
-        return Some("ed1-defect-election");
-    }
-    None
-}
-
 #[tear_pbt::test(runs = 500)]
 fn generated_programs_agree_with_effect() {
     let Some(oracle) = oracle() else { return };
     property(program(3), |cx, p| {
         let theirs = upstream(oracle, &p);
         let ours = ours(&p);
-        if ours != theirs
-            && let Some(known) = known(&ours, &theirs)
-        {
-            cx.collect(format!("known: {known}"));
-            return;
-        }
+        // No known differences: ED1 (defect election) is matched since
+        // `Cause::elect_defects`, so every run must agree outright.
+        cx.collect(if ours["exit"].get("ok").is_some() {
+            "success"
+        } else {
+            "failure"
+        });
         assert_eq!(ours, theirs, "programs disagree on\n{}", to_json(&p));
     })
     .check();

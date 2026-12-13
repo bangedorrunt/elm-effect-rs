@@ -38,6 +38,7 @@ pub type Body<A, E> = Box<dyn FnOnce(&Ctx) -> Exit<A, E> + Send>;
 /// interrupts every other body (released before this returns) and wins.
 pub fn all<A, E>(rt: &Runtime, bodies: Vec<Body<A, E>>, concurrency: Concurrency) -> Exit<Vec<A>, E>
 where
+    E: std::fmt::Debug,
     A: Send + 'static,
     E: Send + 'static,
 {
@@ -55,6 +56,7 @@ pub fn all_with_deadline<A, E>(
     deadline: crate::Duration,
 ) -> Exit<Vec<A>, E>
 where
+    E: std::fmt::Debug,
     A: Send + 'static,
     E: Send + 'static,
 {
@@ -88,6 +90,7 @@ fn all_bounded<A, E>(
     deadline: std::time::Duration,
 ) -> Exit<Vec<A>, E>
 where
+    E: std::fmt::Debug,
     A: Send + 'static,
     E: Send + 'static,
 {
@@ -166,6 +169,10 @@ where
                 let mut cause = cause;
                 if let Some(Exit::Failure(tail)) = tail {
                     cause.append_defects(tail.defects().into_iter().cloned().collect());
+                    // Effect 4 combines a later failure into the terminal
+                    // cause with `causeElectDefects`: a cleanup that died
+                    // turns the typed failure into a defect.
+                    cause = cause.elect_defects();
                 }
                 if failure.is_none() {
                     failure = Some(cause);
@@ -213,6 +220,7 @@ pub fn all_discard<A, E>(
     concurrency: Concurrency,
 ) -> Exit<(), E>
 where
+    E: std::fmt::Debug,
     A: Send + 'static,
     E: Send + 'static,
 {
@@ -336,6 +344,7 @@ pub fn for_each<T, A, E>(
     f: impl Fn(T, &Ctx) -> Exit<A, E> + Send + Sync + 'static,
 ) -> Exit<Vec<A>, E>
 where
+    E: std::fmt::Debug,
     T: Send + 'static,
     A: Send + 'static,
     E: Send + 'static,

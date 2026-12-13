@@ -34,7 +34,7 @@ fn tracked<A, E, R>(
 ) -> Effect<A, E, R>
 where
     A: Send + 'static,
-    E: Send + 'static,
+    E: std::fmt::Debug + Send + 'static,
     R: Requirement,
 {
     let counter = counter.clone();
@@ -147,7 +147,7 @@ fn tracked_errors<A, E, R>(
 ) -> Effect<A, E, R>
 where
     A: Send + 'static,
-    E: Send + 'static,
+    E: std::fmt::Debug + Send + 'static,
     R: Requirement,
 {
     let counter = counter.clone();
@@ -162,7 +162,7 @@ fn tracked_defects<A, E, R>(
 ) -> Effect<A, E, R>
 where
     A: Send + 'static,
-    E: Send + 'static,
+    E: std::fmt::Debug + Send + 'static,
     R: Requirement,
 {
     let counter = counter.clone();

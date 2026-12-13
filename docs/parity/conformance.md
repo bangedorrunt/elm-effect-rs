@@ -85,9 +85,14 @@ Evidence:
   least 10% of machines have a parallel state, 5% history and 5% finish
   (`cover`), so a generator change that stops reaching them fails the run.
   The code from before X10's fix fails it on the first machines it tries.
-- A run that the X9 label would cover is still a failure when our leaves are
-  not a legal configuration, so the label cannot hide a broken state set
-  again (it hid X10).
+- The differential has no label left for our side: X9 is matched, and the
+  only known difference, X11, is upstream's (its final leaves, or its trace,
+  enter a region whose parallel parent is not active while ours stay well
+  nested). A run whose leaves are not a legal configuration always fails,
+  so no label can hide a broken state set again (the old X9 label hid X10).
+  About 13% of generated machines have two assigning transitions that can
+  fire in one microstep (`cover("context patches", 5)`); with the patch rule
+  turned off they fail on the first such machine.
 - The oracle and the fixture runner enqueue plain actions with `enq`, so
   they run in effect order. With that, upstream's order is exit, transition
   actions, entry, the same as our law L1.
@@ -110,6 +115,11 @@ pinned commit). Behaviour that changed for existing machines:
 - A machine whose initial top-level state is compound no longer ends when
   that state reaches a final child, and a machine that is done ignores
   later events.
+- Two transitions in one microstep that write the same context key: the
+  last one wins, and each transition's actions see the context the
+  microstep started with (X9). `DynamicMachine` does this always; a typed
+  `Machine` opts in with `MachineBuilder::context_patches(merge)`, where
+  `merge(context, base, patched)` copies what the transition changed.
 - A final state nested in a compound state now takes its `always`
   transitions. A done machine takes no further micro-steps in the step that
   completed it either, as upstream's macrostep loop stops once the snapshot
@@ -124,15 +134,14 @@ pinned commit). Behaviour that changed for existing machines:
 | X5 | A reentering transition whose targets stay inside its source, the source being a region | Sibling regions were exited and re-entered too | Only the source subtree is exited and re-entered (fixture `reentering_inside_a_region_keeps_the_sibling_regions`) |
 | X6 | Transition selection under a parallel state | An ancestor's transition was dropped whenever a descendant took one | One transition per active leaf, then conflicts by exit set (fixture `an_ancestor_transition_still_fires_for_a_region_without_one`) |
 | X8 | Transitions declared on a final state | A final state never took any transition | A nested final state takes its `always` transitions; event and delayed transitions on a final state are still skipped and the event goes on to its ancestors; a top-level final state ends the machine before its `always` can fire (fixtures `a_nested_final_state_takes_its_always_transition`, `a_top_level_final_state_does_not_take_its_always_transition`, `a_nested_final_state_ignores_its_own_events_but_its_parent_answers`) |
+| X9 | Two transitions in one microstep both update context (possible only under a parallel state) | Actions ran in order on one context, so both updates landed (`count` went up by two) | Each transition's actions run on a copy of the context from the start of the microstep, and its changes are merged in transition order, so the last write to a key wins, as upstream's `mergeContextPatch` (fixture `two_regions_assigning_the_same_key_in_one_microstep_keep_the_last_patch`, typed opt-in `tests/context_patches.rs`) |
 | X10 | On one event or eventless round, a region's transition leaves its parallel state while the parallel state's own transition targets one of its regions | The parallel state was re-entered with only one region (an illegal configuration), or the region was left active outside its parent | Both transitions' actions run, as upstream; the parallel state comes back with every region, in document order (fixture `a_region_leaving_its_parallel_state_beside_the_parallel_states_own_transition_keeps_every_region`), and when the region's transition leaves the parallel state for good, the other transition enters nothing |
 
 ### Divergences
 
 | Id | Case | Upstream (6.0.0-beta.12) | Ours | Status |
 |---|---|---|---|---|
-| X9 | Two transitions in one microstep both update context (possible only under a parallel state) | Each transition's context patch is computed from the snapshot the microstep started from, and the last patch wins | Actions run in order on one context, so every update lands | Needs a decision: our actions take `&mut C`, so matching upstream means patch-style actions |
-
-| X11 | The X10 case where the region's transition leaves the parallel state for a state outside it | Re-enters the targeted region without its parallel parent, an illegal configuration (leaves such as `[s4, s5]` with `s5` a region of an inactive `s0`), then may take another eventless round from there | Enters only the outside target, a legal configuration | Upstream bug; ours kept |
+| X11 | The X10 case where the region's transition leaves the parallel state for a state outside it | Re-enters the targeted region without its parallel parent, an illegal configuration (leaves such as `[s4, s5]` with `s5` a region of an inactive `s0`), then may take another eventless round from there; in some machines only the trace shows it (a region's `in:` with no `in:` for its parallel parent) and a later round repairs the leaves | Enters only the outside target, a legal configuration | Upstream bug; ours kept |
 
 Each has a matching branch in `known` in the differential;
 `XSTATE_KNOWN=fail` makes them fail again.
@@ -162,10 +171,8 @@ says which engine upstream agrees with. About 98% of runs agree outright.
 | P2 | A parallel state targeting itself without `reenter` | Nothing happens | Its regions are exited and re-entered |
 | P3 | An ancestor's transition under a parallel state, when a descendant takes one for the same event | The ancestor's transition is dropped (beta.3 selection) | Kept unless the exit sets meet |
 | P4 | A transition that leaves its parallel region | The parallel state and the source region stay (beta.1 behaviour) | The parallel state is exited and re-entered (X1) |
-| X9 | Two context updates in one microstep | Patches as upstream | Ours applies both |
-
-Labels name the first pattern found in the machine, so a run labelled P3 or
-P4 can occasionally owe its difference to X9.
+Labels name the first pattern found in the machine. X9 (context patches)
+is no longer on this list: ours, plusthree and upstream all merge patches.
 
 ## Effect (elm-effect `Schedule`, `retry`, `repeat`, error handling and finalizers)
 
@@ -211,7 +218,7 @@ Evidence:
   (`conformance/effect/program.ts`, bun on the pinned source). The exit (every
   `Fail`, `Die` and `Interrupt` reason, in order) and the trace of handlers
   and finalizers that ran must agree. 500 programs per run in CI, several
-  2,000-program nightly runs clean apart from ED1; with the pre-fix
+  2,000-program nightly runs clean with no known differences; with the pre-fix
   `effect.rs` it fails within a few dozen programs.
 
 ### Fixed
@@ -224,9 +231,8 @@ Evidence:
 | E4 | `catch` on a cause with more than one reason (two failing releases, a `Fail` beside an interrupt) | Passed the whole cause through uncaught | Catches the first `Fail` unless the cause holds a `Die`, as `findRecoverableError` does; `or_else_succeed`, `or_else`, `first_success_of` and the stream pulls built on it follow |
 | E5 | `catch_defect` on a cause holding a `Die` beside a `Fail` or an interrupt | Passed through uncaught | Fires on the first `Die` wherever it is, as `findDefect` does |
 | E6 | `result` on a cause with more than one reason | Treated as a defect | Gives `Err` of the first `Fail` unless the cause holds a `Die`, matching `Effect.result` |
+| E7 (was ED1) | A cause holding both a `Die` and a `Fail`: a release or `on_exit` finalizer that fails after a defect, a typed failure whose finalizer dies, every `race_all` racer failing with a defect among them, a parallel batch whose failing body's cleanup dies, and `catch`/`result` on such a cause | The `Fail` stayed typed, so a later `map_err` still mapped it | Every `Fail` becomes a `Die` (`Cause::elect_defects`, message is the error's `Debug`), as `causeElectDefects` does, so later error handlers skip it (`tests/defect_election.rs`). Error types used with `catch`, the `on_exit`/`on_error` family, `acquire_use_release`, `or_else_succeed`, `first_success_of`, `race_all`, the `concurrency` fan-outs, metric `track*` and the stream pulls built on them now need `Debug` |
 
 ### Divergences
 
-| Id | Case | Upstream | Ours | Why |
-|---|---|---|---|---|
-| ED1 | A cause holding both a `Die` and a `Fail` (a release fails after a defect) | `causeElectDefects` turns every `Fail` into a `Die` when a finalizer's cause is merged in, so later `mapError`s skip it | The `Fail` stays typed, so a later `map_err` still maps it | Making a defect from an `E` needs a `Debug`/`Display` bound on every error type, a public API change; left for a decision |
+None left in the generated programs. (ED1 is fixed as E7.)

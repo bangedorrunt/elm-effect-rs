@@ -44,7 +44,7 @@ EFFECT_SRC=/tmp/effect/packages/effect/src \
 ```
 
 The Effect program differential (error handling and finalizers) needs the
-same setup; `EFFECT_KNOWN=fail` makes the known divergence (ED1) fail too:
+same setup; it has no known differences, so every generated program must agree:
 
 ```bash
 EFFECT_SRC=/tmp/effect/packages/effect/src \

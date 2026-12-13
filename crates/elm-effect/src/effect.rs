@@ -382,7 +382,7 @@ impl<A, B, E, R, U, Rel> ErasedStep<B, E> for AcquireUseRelease<A, B, E, R, U, R
 where
     A: Clone + Send + 'static,
     B: Send + 'static,
-    E: PartialEq + Send + 'static,
+    E: PartialEq + std::fmt::Debug + Send + 'static,
     R: Requirement,
     U: FnOnce(A) -> Effect<B, E, R> + Send + 'static,
     Rel: FnOnce(A, &Exit<B, E>) -> Effect<(), E> + Send + 'static,
@@ -418,7 +418,9 @@ where
                 live.with_masked(|| release_fn(resource, &use_exit).run_sync_with(&services));
             return match released {
                 Ok(()) => Err(Cause::interrupt(Some(live.id()))),
-                Err(release) => Err(release.combine(Cause::interrupt(Some(live.id())))),
+                Err(release) => Err(release
+                    .combine(Cause::interrupt(Some(live.id())))
+                    .elect_defects()),
             };
         }
 
@@ -443,7 +445,9 @@ where
             (Exit::Success(value), Ok(())) => Ok(value),
             (Exit::Success(_), Err(release)) => Err(release),
             (Exit::Failure(used), Ok(())) => Err(used),
-            (Exit::Failure(used), Err(release)) => Err(used.combine(release)),
+            // Effect 4's `combineFinalizerCause`: a failed release after a
+            // failed use merges both and elects defects.
+            (Exit::Failure(used), Err(release)) => Err(used.combine(release).elect_defects()),
         }
     }
 }
@@ -1607,7 +1611,10 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
     /// failure (defects and interrupts pass through, as in `catch`). All
     /// effects failing leaves the last failure; an empty collection is a
     /// defect, matching Effect 4's message.
-    pub fn first_success_of(effects: Vec<Self>) -> Self {
+    pub fn first_success_of(effects: Vec<Self>) -> Self
+    where
+        E: std::fmt::Debug,
+    {
         let mut rest = effects.into_iter().rev();
         let Some(mut succeed_with) = rest.next() else {
             return Effect::die(Defect::new("Received an empty collection of effects"));
@@ -2056,6 +2063,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
     /// dedups equal reasons - Effect 4's own `Equal`/`Hash` rule.
     pub fn acquire_use_release<B, U, Rel>(self, use_fn: U, release_fn: Rel) -> Effect<B, E, R>
     where
+        E: std::fmt::Debug,
         A: Clone + Send + 'static,
         B: Send + 'static,
         E: PartialEq,
@@ -2091,6 +2099,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
     /// `[Interrupt, Die]` rather than an unwind past the caller's `exit()`.
     pub fn on_exit<F>(self, f: F) -> Self
     where
+        E: std::fmt::Debug,
         F: FnOnce(&Exit<A, E>) + Send + 'static,
     {
         let slot = Arc::new(std::sync::Mutex::new(Some(f)));
@@ -2114,6 +2123,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
                         // reasons, after them, as Effect 4 combines the two.
                         if let Some(defect) = defect {
                             cause.reasons.push(Reason::Die(defect));
+                            return Effect::fail_with(cause.elect_defects());
                         }
                         Effect::fail_with(cause)
                     }
@@ -2128,6 +2138,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
     /// predicate declines, skip it; the outcome passes through unchanged.
     pub fn on_error_if<P, F>(self, mut predicate: P, f: F) -> Self
     where
+        E: std::fmt::Debug,
         P: FnMut(&Cause<E>) -> bool + Send + 'static,
         F: FnOnce(&Cause<E>) + Send + 'static,
     {
@@ -2145,6 +2156,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
     /// finalizer; `Err` and success exits skip it.
     pub fn on_error_filter<B, X, S, F>(self, selector: S, f: F) -> Self
     where
+        E: std::fmt::Debug,
         B: Send + 'static,
         S: FnOnce(&Cause<E>) -> std::result::Result<B, X> + Send + 'static,
         F: FnOnce(B, &Cause<E>) + Send + 'static,
@@ -2163,6 +2175,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
     /// carry its own finalizer.
     pub fn on_exit_if<P, F>(self, mut predicate: P, f: F) -> Self
     where
+        E: std::fmt::Debug,
         P: FnMut(&Exit<A, E>) -> bool + Send + 'static,
         F: FnOnce(&Exit<A, E>) + Send + 'static,
     {
@@ -2178,6 +2191,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
     /// finalizer; `Err` skips it.
     pub fn on_exit_filter<B, X, S, F>(self, selector: S, f: F) -> Self
     where
+        E: std::fmt::Debug,
         B: Send + 'static,
         S: FnOnce(&Exit<A, E>) -> std::result::Result<B, X> + Send + 'static,
         F: FnOnce(B, &Exit<A, E>) + Send + 'static,
@@ -2194,16 +2208,17 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
     /// even beside other failures or an interrupt. A cause with a `Die` is
     /// not recoverable and passes through; so does a cause with no `Fail`.
     ///
-    /// One difference: Effect 4 also turns every `Fail` of a cause that has a
-    /// `Die` into a `Die` on the way out. That needs the error rendered as a
-    /// defect, which `E` cannot promise here, so the `Fail` stays typed.
+    /// A cause that has a `Die` re-raises with every `Fail` turned into a
+    /// `Die` ([`Cause::elect_defects`]), as Effect 4 does; that is why `E`
+    /// must be `Debug`: the error becomes the defect's message.
     pub fn catch<F>(self, on_fail: F) -> Self
     where
+        E: std::fmt::Debug,
         F: FnOnce(E) -> Self + Send + 'static,
     {
         self.fold_e(Effect::succeed, move |mut cause| {
             if cause.has_dies() {
-                return Effect::fail_with(cause);
+                return Effect::fail_with(cause.elect_defects());
             }
             match cause
                 .reasons
@@ -2224,6 +2239,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
     /// combinator never recovers an error it did not name.
     pub fn catch_if<P, F>(self, mut predicate: P, handler: F) -> Self
     where
+        E: std::fmt::Debug,
         P: FnMut(&E) -> bool + Send + 'static,
         F: FnOnce(E) -> Self + Send + 'static,
     {
@@ -2242,6 +2258,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
     /// receives `E` and nothing is widened.
     pub fn catch_if_else<P, F, G>(self, mut predicate: P, handler: F, or_else: G) -> Self
     where
+        E: std::fmt::Debug,
         P: FnMut(&E) -> bool + Send + 'static,
         F: FnOnce(E) -> Self + Send + 'static,
         G: FnOnce(E) -> Self + Send + 'static,
@@ -2263,6 +2280,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
     /// the predicate spelled as a tag.
     pub fn catch_tag<F>(self, tag: &'static str, handler: F) -> Self
     where
+        E: std::fmt::Debug,
         E: crate::tagged::TaggedError,
         F: FnOnce(E) -> Self + Send + 'static,
     {
@@ -2278,6 +2296,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
     /// handler.
     pub fn or_else_succeed<F>(self, value: F) -> Self
     where
+        E: std::fmt::Debug,
         F: FnOnce() -> A + Send + 'static,
     {
         self.catch(move |_| Effect::succeed(value()))
@@ -2295,6 +2314,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
         or_else: G,
     ) -> Self
     where
+        E: std::fmt::Debug,
         E: crate::tagged::TaggedError,
         G: FnOnce(E) -> Self + Send + 'static,
     {
@@ -2315,6 +2335,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
     /// produced, which is what makes this a tap and not a handler.
     pub fn tap_error_tag<F, B>(self, tag: &'static str, tap: F) -> Self
     where
+        E: std::fmt::Debug,
         E: crate::tagged::TaggedError + Clone,
         F: FnOnce(&E) -> Effect<B, E, R> + Send + 'static,
         B: Send + 'static,
@@ -2373,6 +2394,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
     /// it was interrupted, which is all this combinator needs.
     pub fn on_interrupt<F>(self, f: F) -> Self
     where
+        E: std::fmt::Debug,
         F: FnOnce() + Send + 'static,
     {
         let slot = std::sync::Arc::new(std::sync::Mutex::new(Some(f)));
@@ -2594,7 +2616,7 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
                 // the first `Fail` is the error, and a cause without one
                 // (interrupts only) re-raises unchanged.
                 if cause.has_dies() {
-                    return Effect::die_like(cause, "result");
+                    return Effect::die_like(cause.elect_defects(), "result");
                 }
                 match cause
                     .reasons

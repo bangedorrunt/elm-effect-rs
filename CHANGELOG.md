@@ -5,6 +5,30 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed (breaking)
+
+- Defect election, as Effect 4's `causeElectDefects` (E7, was ED1 in
+  `docs/parity/conformance.md`): once a cause holds a defect, its typed
+  failures become defects too. This applies when a release or `on_exit`
+  finalizer fails after a defect (or dies after a typed failure), when every
+  `race_all` racer fails and one died, when a parallel batch's failing body
+  has a cleanup that dies, and to `catch`/`result` on such a cause. New
+  `Cause::elect_defects`.
+  Migration: error types used with `catch`, `catch_if`, `catch_tags`,
+  `or_else_succeed`, `first_success_of`, `on_exit` and the `on_error`/
+  `on_exit` filters, `on_interrupt`, `acquire_use_release`, `race_all`, the
+  `concurrency` fan-outs (`all`, `for_each`, ...), metric `track*` and the
+  stream `catch*` pulls now need `Debug` (the defect's message is the
+  error's `Debug`). Generic helpers over these add `E: std::fmt::Debug`.
+- XState context patches (X9): when two transitions in one microstep write
+  the same context key, the last write wins and each transition's actions
+  see the context the microstep started with, as XState v6's
+  `mergeContextPatch`. `DynamicMachine` always does this. Typed `Machine`s
+  keep running transition actions in order on the live context unless they
+  opt in with `MachineBuilder::context_patches(merge)`.
+
 ## [0.4.4] - 2026-11-24
 
 ### Added

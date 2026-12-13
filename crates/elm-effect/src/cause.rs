@@ -117,6 +117,32 @@ impl<E: std::fmt::Debug, D: std::fmt::Display> std::fmt::Display for Cause<E, D>
 /// annotation; the schema adapter, generic over its defect, builds through
 /// [`Cause::from_reasons`] instead.
 impl<E> Cause<E> {
+    /// Effect 4's `causeElectDefects`: when the cause holds a `Die` and a
+    /// `Fail`, every `Fail` becomes a `Die` (a defect takes precedence over a
+    /// typed failure once both are present). Any other cause is returned
+    /// unchanged. The error is rendered with `Debug` as the defect's message;
+    /// annotations are kept.
+    #[must_use]
+    pub fn elect_defects(self) -> Self
+    where
+        E: std::fmt::Debug,
+    {
+        let elect = self.has_dies() && self.has_fails();
+        Self {
+            reasons: self
+                .reasons
+                .into_iter()
+                .map(|reason| match reason {
+                    Reason::Fail(e) if elect => Reason::Die(Defect::new(format!("{e:?}"))),
+                    Reason::Fail(e) => Reason::Fail(e),
+                    Reason::Die(d) => Reason::Die(d),
+                    Reason::Interrupt { fiber_id } => Reason::Interrupt { fiber_id },
+                })
+                .collect(),
+            annotations: self.annotations,
+        }
+    }
+
     /// Type identity string, mirroring `Cause.TypeId`.
     pub const TYPE_ID: &'static str = "~effect/Cause";
 

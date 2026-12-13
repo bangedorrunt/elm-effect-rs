@@ -919,7 +919,7 @@ fn concat_causes<E>(mut first: crate::Cause<E>, second: crate::Cause<E>) -> crat
 /// like any other, and the race continues to the first success. If every
 /// body fails, the causes are concatenated. The winners' and losers'
 /// releases all finish before the outcome is returned.
-pub fn race_all<A: Send + 'static, E: Send + 'static>(
+pub fn race_all<A: Send + 'static, E: std::fmt::Debug + Send + 'static>(
     rt: &Runtime,
     bodies: Vec<Body<A, E>>,
 ) -> Exit<A, E> {
@@ -929,7 +929,7 @@ pub fn race_all<A: Send + 'static, E: Send + 'static>(
 /// `Effect.raceAllFirst` in Effect 4: run every body, and complete on the
 /// first COMPLETION of any kind. A failure ends the race immediately (with
 /// that failure), which is what distinguishes it from [`race_all`].
-pub fn race_all_first<A: Send + 'static, E: Send + 'static>(
+pub fn race_all_first<A: Send + 'static, E: std::fmt::Debug + Send + 'static>(
     rt: &Runtime,
     bodies: Vec<Body<A, E>>,
 ) -> Exit<A, E> {
@@ -942,7 +942,7 @@ pub fn race_all_first<A: Send + 'static, E: Send + 'static>(
 /// An empty list has no winner by construction. Effect 4 fails with
 /// NoSuchElementError; this crate has no such type, so the empty case is a
 /// named invariant rather than a silent default outcome.
-fn race_all_impl<A: Send + 'static, E: Send + 'static>(
+fn race_all_impl<A: Send + 'static, E: std::fmt::Debug + Send + 'static>(
     rt: &Runtime,
     bodies: Vec<Body<A, E>>,
     success_wins: bool,
@@ -983,10 +983,16 @@ fn race_all_impl<A: Send + 'static, E: Send + 'static>(
             // Every leg answered: the channel closed. Only reachable when
             // success_wins is true and every body failed.
             Err(_) => {
-                break Exit::Failure(crate::Cause {
-                    reasons: failures,
-                    ..crate::Cause::empty()
-                });
+                // Effect 4 raceAll: `causeElectDefects` over every loser's
+                // reasons, so a defect among them turns typed failures into
+                // defects too.
+                break Exit::Failure(
+                    crate::Cause {
+                        reasons: failures,
+                        ..crate::Cause::empty()
+                    }
+                    .elect_defects(),
+                );
             }
         }
     };

@@ -55,7 +55,14 @@ pub struct Machine<S: Ord + Clone, E, C: Clone, CMD> {
     pub(crate) root_parallel: bool,
     pub(crate) root_entry_actions: Vec<LifecycleFn<C, CMD, E>>,
     pub(crate) root_exit_actions: Vec<LifecycleFn<C, CMD, E>>,
+    pub(crate) context_patch: Option<ContextPatchFn<C>>,
 }
+
+/// How a transition's context changes are merged under XState's patch rule:
+/// `(context, base, patched)`, where `base` is the context the microstep
+/// started from and `patched` is `base` after that transition's actions.
+/// See [`MachineBuilder::context_patches`].
+pub type ContextPatchFn<C> = Arc<dyn Fn(&mut C, &C, C) + Send + Sync>;
 
 impl<S, E, C, CMD> Machine<S, E, C, CMD>
 where
@@ -1096,6 +1103,9 @@ where
 
         let before = state.configuration.clone();
         let active = self.active_nodes(&before);
+        // XState computes each transition's context patch from the snapshot
+        // the microstep started from, before any exit action ran.
+        let base = self.context_patch.as_ref().map(|_| state.context.clone());
 
         let mut exiting: BTreeSet<S> = BTreeSet::new();
         let mut domains: Vec<Option<S>> = Vec::with_capacity(selections.len());
@@ -1142,9 +1152,25 @@ where
                 .cloned(),
         );
 
-        for selection in selections {
-            for action in &selection.transition.actions {
-                action(&mut state.context, event, out.enq);
+        match (&self.context_patch, &base) {
+            (Some(merge), Some(base)) => {
+                for selection in selections {
+                    if selection.transition.actions.is_empty() {
+                        continue;
+                    }
+                    let mut patched = base.clone();
+                    for action in &selection.transition.actions {
+                        action(&mut patched, event, out.enq);
+                    }
+                    merge(&mut state.context, base, patched);
+                }
+            }
+            _ => {
+                for selection in selections {
+                    for action in &selection.transition.actions {
+                        action(&mut state.context, event, out.enq);
+                    }
+                }
             }
         }
 
@@ -1762,6 +1788,7 @@ pub struct MachineBuilder<S: Ord + Clone, E, C: Clone, CMD> {
     root_parallel: bool,
     root_entry_actions: Vec<LifecycleFn<C, CMD, E>>,
     root_exit_actions: Vec<LifecycleFn<C, CMD, E>>,
+    context_patch: Option<ContextPatchFn<C>>,
 }
 
 impl<S, E, C, CMD> MachineBuilder<S, E, C, CMD>
@@ -1780,7 +1807,27 @@ where
             root_parallel: false,
             root_entry_actions: Vec::new(),
             root_exit_actions: Vec::new(),
+            context_patch: None,
         }
+    }
+
+    /// Apply transition actions under XState v6's context-patch rule. Each
+    /// transition of a microstep runs its actions on a copy of the context
+    /// as the microstep started (before exit actions), and `merge` folds the
+    /// result into the live context in transition order, so when two
+    /// transitions write the same field the last one wins, as XState's
+    /// `mergeContextPatch` does. `merge(context, base, patched)` should copy
+    /// into `context` what differs between `base` and `patched`.
+    ///
+    /// Without this, transition actions run one after another on the live
+    /// context, so both updates land. [`DynamicMachine`](crate::DynamicMachine)
+    /// always uses the patch rule, merging top-level JSON keys.
+    pub fn context_patches(
+        mut self,
+        merge: impl Fn(&mut C, &C, C) + Send + Sync + 'static,
+    ) -> Self {
+        self.context_patch = Some(Arc::new(merge));
+        self
     }
 
     /// Treat every top-level node as a region of an implicit parallel root.
@@ -1909,6 +1956,7 @@ where
             root_parallel: self.root_parallel,
             root_entry_actions: self.root_entry_actions,
             root_exit_actions: self.root_exit_actions,
+            context_patch: self.context_patch,
         }
     }
 }

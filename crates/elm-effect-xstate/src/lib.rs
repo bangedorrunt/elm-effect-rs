@@ -49,7 +49,7 @@ pub use dynamic::{
     TransitionConfig, TransitionRule,
 };
 pub use host::{DrivenMachine, HostScheduler, HostTimers, PersistedTimer, TimerOp, TimerToken};
-pub use machine::{Machine, MachineBuilder};
+pub use machine::{ContextPatchFn, Machine, MachineBuilder};
 #[doc(hidden)]
 pub use macros::__macro_support;
 pub use observer::{MicrostepKind, MicrostepRecord, MicrostepTrace, Observer};

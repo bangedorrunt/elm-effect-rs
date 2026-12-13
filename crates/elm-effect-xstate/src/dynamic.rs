@@ -51,6 +51,33 @@ pub struct DynamicContext {
 }
 
 impl DynamicContext {
+    /// XState's `mergeContextPatch` for one transition: every top-level key
+    /// of `data` that the transition changed from `base` is copied over
+    /// (last writer wins), and the trace entries it added are appended.
+    pub fn merge_patch(&mut self, base: &Self, patched: Self) {
+        match (&mut self.data, &base.data, patched.data) {
+            (
+                serde_json::Value::Object(live),
+                serde_json::Value::Object(before),
+                serde_json::Value::Object(after),
+            ) => {
+                for (key, value) in after {
+                    if before.get(&key) != Some(&value) {
+                        live.insert(key, value);
+                    }
+                }
+            }
+            (live, before, after) => {
+                if *before != after {
+                    *live = after;
+                }
+            }
+        }
+        if let Some(added) = patched.log.get(base.log.len()..) {
+            self.log.extend_from_slice(added);
+        }
+    }
+
     /// Create dynamic context from an initial JSON data value.
     pub fn from_data(data: serde_json::Value) -> Self {
         Self {
@@ -1024,6 +1051,7 @@ impl DynamicMachineBuilder {
         if self.config.r#type.as_deref() == Some("parallel") {
             builder = builder.root_parallel();
         }
+        builder = builder.context_patches(DynamicContext::merge_patch);
 
         for entry_name in self.config.entry.clone().into_vec() {
             let action_fn = Self::build_action_fn(entry_name, &self.actions);

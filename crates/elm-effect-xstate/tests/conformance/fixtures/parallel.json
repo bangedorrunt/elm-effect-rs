@@ -2093,5 +2093,70 @@
         "enter_right"
       ]
     }
+  },
+  {
+    "name": "two_regions_assigning_the_same_key_in_one_microstep_keep_the_last_patch",
+    "description": "On one event both regions of a parallel state take a transition that assigns count; each patch is computed from the context the microstep started with, so the last one wins (count goes up by one per event), while a key only one transition writes keeps its update",
+    "source": "xstate@6.0.0-beta.12 commit 801fd71 packages/core/src/stateUtils.ts: microstep computes each transition's result from currentSnapshot and merges res.context patches in order (mergeContextPatch); checked with conformance/xstate/oracle.mjs",
+    "machine": {
+      "initial": "Panel",
+      "context": {
+        "count": 0,
+        "other": 0
+      },
+      "states": {
+        "Panel": {
+          "type": "parallel"
+        },
+        "Left": {
+          "parent": "Panel",
+          "on": {
+            "GO": {
+              "actions": [
+                "assign:count+=1",
+                "left_go"
+              ]
+            }
+          }
+        },
+        "Right": {
+          "parent": "Panel",
+          "on": {
+            "GO": {
+              "actions": [
+                "assign:count+=1",
+                "assign:other+=1",
+                "right_go"
+              ]
+            }
+          }
+        }
+      }
+    },
+    "events": [
+      {
+        "type": "GO"
+      },
+      {
+        "type": "GO"
+      }
+    ],
+    "expected": {
+      "final_state": "Left",
+      "final_states": [
+        "Left",
+        "Right"
+      ],
+      "context": {
+        "count": 2,
+        "other": 2
+      },
+      "trace": [
+        "left_go",
+        "right_go",
+        "left_go",
+        "right_go"
+      ]
+    }
   }
 ]

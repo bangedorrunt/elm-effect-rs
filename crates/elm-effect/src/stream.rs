@@ -683,6 +683,7 @@ impl<A: Send + 'static, E: Send + 'static, R: crate::effect::Requirement> Stream
     /// where `Effect::catch` already fires only on a clean single `Fail`.
     pub fn catch<F>(self, handler: F) -> Self
     where
+        E: std::fmt::Debug,
         F: FnOnce(E) -> Self + Send + 'static,
     {
         let handler: Arc<Mutex<Option<F>>> = Arc::new(Mutex::new(Some(handler)));
@@ -1803,6 +1804,7 @@ fn catch_family_pump<A, E, R>(
     predicate: Arc<dyn Fn(&E) -> bool + Send + Sync>,
 ) -> Effect<Option<Vec<A>>, E, R>
 where
+    E: std::fmt::Debug,
     A: Send + 'static,
     E: Send + 'static,
     R: crate::effect::Requirement,
@@ -1927,6 +1929,7 @@ impl<A: Send + 'static, E: Send + 'static, R: crate::effect::Requirement> Stream
     /// `catchTag`/`catchReason` compose through ordinary closures.
     pub fn catch_if<P, F>(self, predicate: P, handler: F) -> Self
     where
+        E: std::fmt::Debug,
         P: Fn(&E) -> bool + Send + Sync + 'static,
         F: FnOnce(E) -> Self + Send + 'static,
     {
@@ -1956,6 +1959,7 @@ impl<A: Send + 'static, E: Send + 'static, R: crate::effect::Requirement> Stream
     /// `Result` selector in place of a boolean predicate.
     pub fn catch_filter<S, EF, H, G>(self, selector: EF, handler: H, or_else: G) -> Self
     where
+        E: std::fmt::Debug,
         S: Send + 'static,
         EF: FnOnce(E) -> std::result::Result<S, String> + Send + 'static,
         H: FnOnce(S) -> Self + Send + 'static,

@@ -941,6 +941,11 @@ const FEATURES: &[Feature] = &[
         ],
     },
     Feature {
+        name: "parallel_context_patches_last_wins",
+        fixture: "parallel.json",
+        cases: &["two_regions_assigning_the_same_key_in_one_microstep_keep_the_last_patch"],
+    },
+    Feature {
         name: "after_internal_target_child",
         fixture: "after.json",
         cases: &["after_internal_target_child"],

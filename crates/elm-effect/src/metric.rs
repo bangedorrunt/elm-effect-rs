@@ -1066,6 +1066,7 @@ impl<A: Send + 'static, E: Send + 'static, R: crate::Requirement> Effect<A, E, R
     /// (`Metric.test.ts:863`).
     pub fn track<F>(self, metrics: &Metrics, record: F) -> Self
     where
+        E: std::fmt::Debug,
         F: Fn(&Exit<A, E>, &mut MetricRegistry) + Send + 'static,
     {
         let metrics = metrics.clone();
@@ -1078,6 +1079,7 @@ impl<A: Send + 'static, E: Send + 'static, R: crate::Requirement> Effect<A, E, R
     /// Effect 4's `tapError` rule (`Metric.test.ts:943`).
     pub fn track_errors<F>(self, metrics: &Metrics, record: F) -> Self
     where
+        E: std::fmt::Debug,
         F: Fn(&E, &mut MetricRegistry) + Send + 'static,
     {
         let metrics = metrics.clone();
@@ -1098,6 +1100,7 @@ impl<A: Send + 'static, E: Send + 'static, R: crate::Requirement> Effect<A, E, R
     /// (`Metric.test.ts:966`).
     pub fn track_defects<F>(self, metrics: &Metrics, record: F) -> Self
     where
+        E: std::fmt::Debug,
         F: Fn(&Defect, &mut MetricRegistry) + Send + 'static,
     {
         let metrics = metrics.clone();

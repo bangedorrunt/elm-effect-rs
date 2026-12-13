@@ -344,6 +344,23 @@ fn transitions(machine: &Value) -> Vec<(String, Option<String>, bool, String)> {
     out
 }
 
+/// Whether two transitions that assign context can fire in one microstep
+/// (same event, one source under a parallel state): the shape where XState
+/// merges per-transition context patches and the last one wins (X9).
+fn context_patch_shape(machine: &Value) -> bool {
+    let under_parallel = |n: &str| {
+        ancestors(machine, n)
+            .iter()
+            .any(|a| machine["states"][a]["type"].as_str() == Some("parallel"))
+    };
+    let assigning = assigning_transitions(machine);
+    assigning.iter().enumerate().any(|(i, (a, ea))| {
+        assigning[i + 1..]
+            .iter()
+            .any(|(b, eb)| ea == eb && (under_parallel(a) || under_parallel(b)))
+    })
+}
+
 /// `(source, trigger)` for every transition that runs `assign:count+=1`.
 fn assigning_transitions(machine: &Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
@@ -370,6 +387,27 @@ fn assigning_transitions(machine: &Value) -> Vec<(String, String)> {
     out
 }
 
+/// Whether a run's trace enters a state while its parent is not active,
+/// following the `in:`/`out:` entries every generated state traces.
+fn entered_without_parent(machine: &Value, run: &Value) -> bool {
+    let mut active = BTreeSet::new();
+    run["trace"].as_array().into_iter().flatten().any(|a| {
+        let a = a.as_str().unwrap_or_default();
+        if let Some(s) = a.strip_prefix("in:") {
+            let orphan = machine["states"][s]["parent"]
+                .as_str()
+                .is_some_and(|p| !active.contains(p));
+            active.insert(s.to_owned());
+            orphan
+        } else {
+            if let Some(s) = a.strip_prefix("out:") {
+                active.remove(s);
+            }
+            false
+        }
+    })
+}
+
 fn ancestors(machine: &Value, node: &str) -> Vec<String> {
     let mut out = vec![node.to_owned()];
     let mut at = machine["states"][node]["parent"].as_str();
@@ -387,22 +425,10 @@ fn known(machine: &Value, ours: &Value, theirs: &Value) -> Option<&'static str> 
     if std::env::var("XSTATE_KNOWN").is_ok_and(|v| v == "fail") {
         return None;
     }
-    let kind = |n: &str| {
-        machine["states"][n]["type"]
-            .as_str()
-            .unwrap_or("atomic")
-            .to_owned()
-    };
-    // X9: two transitions that update context fire in the same microstep.
-    // Upstream computes each transition's context patch from the snapshot
-    // the microstep started from, so the last patch wins (both set
-    // `count = 1`); our actions run in order on the same context, so both
-    // updates land (`count = 2`). Only possible when one of the sources
-    // sits under a parallel state.
-    // X9 changes context and the trace, and through the guards how many
-    // eventless rounds run, but it never leaves a state set upstream cannot
-    // reach: a run whose leaves are not even a legal configuration is a bug,
-    // not X9 (this label once hid X10, a parallel state losing a region).
+    // A run whose leaves are not even a legal configuration is always a bug
+    // on our side (a label here once hid X10, a parallel state losing a
+    // region). X9 (context patches) is matched since the engine merges each
+    // transition's patch as upstream does, so it has no label.
     let leaves = |v: &Value| -> BTreeSet<String> {
         v["leaves"]
             .as_array()
@@ -424,14 +450,12 @@ fn known(machine: &Value, ours: &Value, theirs: &Value) -> Option<&'static str> 
     if illegal(machine, &leaves(theirs), theirs["done"] == json!(true)).is_some() {
         return Some("x11-upstream-illegal-configuration");
     }
-    let parallel_ancestor = |n: &str| ancestors(machine, n).iter().any(|a| kind(a) == "parallel");
-    let assigning = assigning_transitions(machine);
-    if assigning.iter().enumerate().any(|(i, (a, ea))| {
-        assigning[i + 1..]
-            .iter()
-            .any(|(b, eb)| ea == eb && (parallel_ancestor(a) || parallel_ancestor(b)))
-    }) {
-        return Some("x9-parallel-context-patches");
+    // X11 can also show only in the trace: upstream enters a region of a
+    // parallel state that is not active (no `in:` for the parent since its
+    // last `out:`), and a later microstep repairs the leaves. Our trace must
+    // stay well nested for the label to apply.
+    if entered_without_parent(machine, theirs) && !entered_without_parent(machine, ours) {
+        return Some("x11-upstream-illegal-configuration");
     }
     None
 }
@@ -495,6 +519,10 @@ fn generated_statecharts_agree_with_xstate_v6() {
         } else {
             "running"
         });
+        let patches = context_patch_shape(&machine);
+        if patches {
+            cx.collect("context patches");
+        }
         if ours != theirs
             && let Some(known) = known(&machine, &ours, &theirs)
         {
@@ -502,7 +530,12 @@ fn generated_statecharts_agree_with_xstate_v6() {
             *tally().lock().unwrap().entry(known).or_default() += 1;
             return;
         }
-        *tally().lock().unwrap().entry("agree").or_default() += 1;
+        let agree = if patches {
+            "agree (context patches)"
+        } else {
+            "agree"
+        };
+        *tally().lock().unwrap().entry(agree).or_default() += 1;
         assert_eq!(
             ours,
             theirs,
@@ -510,6 +543,7 @@ fn generated_statecharts_agree_with_xstate_v6() {
             json!({ "machine": machine, "events": events })
         );
     })
+    .cover("context patches", 5.0)
     .check();
     eprintln!("xstate differential: {:?}", tally().lock().unwrap());
 }
@@ -765,7 +799,7 @@ fn generated_statecharts_agree_with_plusthree() {
 
 /// Known differences between our engine and plusthree 0.1.9 (which follows
 /// XState 6.0.0-beta.3). P1 to P4 are plusthree's (upstream beta.12 agrees
-/// with us); X9 is ours (plusthree agrees with upstream).
+/// with us).
 fn known_plusthree(machine: &Value, ours: &Value, theirs: &Value) -> Option<&'static str> {
     if std::env::var("PLUSTHREE_KNOWN").is_ok_and(|v| v == "fail") {
         return None;
@@ -829,14 +863,6 @@ fn known_plusthree(machine: &Value, ours: &Value, theirs: &Value) -> Option<&'st
         })
     }) {
         return Some("p4-region-leaving-transition-keeps-parallel");
-    }
-    let assigning = assigning_transitions(machine);
-    if assigning.iter().enumerate().any(|(i, (a, ea))| {
-        assigning[i + 1..]
-            .iter()
-            .any(|(b, eb)| ea == eb && (under_parallel(a) || under_parallel(b)))
-    }) {
-        return Some("x9-parallel-context-patches");
     }
     None
 }
