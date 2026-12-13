@@ -1119,6 +1119,17 @@ where
             });
         }
 
+        // Another transition of the same microstep may exit the domain this
+        // one keeps (a parallel state's transition into its own region, beside
+        // a region's transition that leaves the parallel state). Upstream
+        // keeps both, since the narrow domain exits nothing, but the kept
+        // scope is gone: this transition's actions run and it enters nothing.
+        // If the parallel state comes back, its regions come back with it.
+        let scope_gone: Vec<bool> = domains
+            .iter()
+            .map(|domain| domain.as_ref().is_some_and(|node| exiting.contains(node)))
+            .collect();
+
         self.record_history(&before, &exiting, &mut state.history);
 
         let mut ordered: Vec<S> = exiting.into_iter().collect();
@@ -1140,7 +1151,9 @@ where
         let mut entered = self.active_nodes(&state.configuration);
         let pending: BTreeSet<S> = selections
             .iter()
-            .filter(|selection| !selection.transition.is_targetless())
+            .zip(&scope_gone)
+            .filter(|(selection, gone)| !selection.transition.is_targetless() && !**gone)
+            .map(|(selection, _)| selection)
             .flat_map(|selection| selection.transition.target_states())
             .flat_map(|target| {
                 self.path_from_root(target)
@@ -1149,10 +1162,25 @@ where
                     .collect::<Vec<_>>()
             })
             .collect();
-        for (selection, domain) in selections.iter().zip(domains) {
-            if selection.transition.is_targetless() {
-                continue;
-            }
+        // Enter in document order of the targets, as upstream enters one
+        // combined entry set: regions on the way to a later target wait for
+        // it (`pending`), so an earlier target must go first.
+        let mut entries: Vec<_> = selections
+            .iter()
+            .zip(domains)
+            .zip(scope_gone)
+            .filter(|((selection, _), gone)| !selection.transition.is_targetless() && !gone)
+            .map(|(entry, _)| entry)
+            .collect();
+        entries.sort_by_key(|(selection, _)| {
+            selection
+                .transition
+                .target_states()
+                .iter()
+                .map(|target| self.compiled.pre_order_idx(target))
+                .min()
+        });
+        for (selection, domain) in entries {
             for target in selection.transition.target_states() {
                 self.enter_from_domain(
                     target,

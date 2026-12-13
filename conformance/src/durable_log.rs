@@ -177,6 +177,9 @@ impl Kernel {
     }
 }
 
+/// The bug `tear test --plant-bug` turns on, to show the model can fail.
+const PLANTED_BUG: &str = "close-is-ignored";
+
 pub struct LogHost {
     file: bool,
 }
@@ -204,7 +207,12 @@ impl Host for LogHost {
         })
     }
 
-    fn act(&self, app: &mut Kernel, action: Action, _ctx: &HostCtx) -> Result<Reply, Failure> {
+    fn act(&self, app: &mut Kernel, action: Action, ctx: &HostCtx) -> Result<Reply, Failure> {
+        // The planted bug (`tear test --plant-bug`): a close that answers
+        // success without closing. The closure checks must catch it.
+        if ctx.bug.as_deref() == Some(PLANTED_BUG) && matches!(action, Action::Close) {
+            return Ok(Reply::Done);
+        }
         app.apply(action)
     }
 
@@ -369,7 +377,7 @@ impl Test for DurableLogTest {
                     .to_owned(),
             ),
             max_steps: Some(14),
-            bug: None,
+            bug: Some(PLANTED_BUG.to_owned()),
             services: None,
             hosts: vec!["mem".to_owned(), "file".to_owned()],
             concurrency: None,

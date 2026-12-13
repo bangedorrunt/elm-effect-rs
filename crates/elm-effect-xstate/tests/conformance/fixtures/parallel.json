@@ -2012,5 +2012,86 @@
       "in_p"
     ]
   }
-}
+},
+  {
+    "name": "a_region_leaving_its_parallel_state_beside_the_parallel_states_own_transition_keeps_every_region",
+    "description": "On one event a region's transition leaves the parallel state (to a sibling region) while the parallel state's own transition targets a region; both run, the parallel state is re-entered and every region comes back",
+    "source": "xstate@6.0.0-beta.12 commit 801fd71 packages/core/src/stateUtils.ts: removeConflictingTransitions keeps both (the parallel state's narrow domain exits nothing), and the entry set re-enters the parallel state with all its regions; checked with conformance/xstate/oracle.mjs",
+    "machine": {
+      "initial": "Panel",
+      "context": {
+        "log": []
+      },
+      "states": {
+        "Panel": {
+          "type": "parallel",
+          "entry": [
+            "enter_panel"
+          ],
+          "exit": [
+            "exit_panel"
+          ],
+          "on": {
+            "GO": {
+              "target": "Left",
+              "actions": [
+                "panel_go"
+              ]
+            }
+          }
+        },
+        "Left": {
+          "parent": "Panel",
+          "entry": [
+            "enter_left"
+          ],
+          "exit": [
+            "exit_left"
+          ],
+          "on": {
+            "GO": {
+              "target": "Right",
+              "actions": [
+                "left_go"
+              ]
+            }
+          }
+        },
+        "Right": {
+          "parent": "Panel",
+          "entry": [
+            "enter_right"
+          ],
+          "exit": [
+            "exit_right"
+          ]
+        }
+      }
+    },
+    "events": [
+      {
+        "type": "GO"
+      }
+    ],
+    "expected": {
+      "final_state": "Left",
+      "final_states": [
+        "Left",
+        "Right"
+      ],
+      "trace": [
+        "enter_panel",
+        "enter_left",
+        "enter_right",
+        "exit_right",
+        "exit_left",
+        "exit_panel",
+        "left_go",
+        "panel_go",
+        "enter_panel",
+        "enter_left",
+        "enter_right"
+      ]
+    }
+  }
 ]

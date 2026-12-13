@@ -934,6 +934,13 @@ const FEATURES: &[Feature] = &[
         cases: &["multi_target_enters_orthogonal_regions"],
     },
     Feature {
+        name: "parallel_scope_exited_by_a_sibling_transition",
+        fixture: "parallel.json",
+        cases: &[
+            "a_region_leaving_its_parallel_state_beside_the_parallel_states_own_transition_keeps_every_region",
+        ],
+    },
+    Feature {
         name: "after_internal_target_child",
         fixture: "after.json",
         cases: &["after_internal_target_child"],

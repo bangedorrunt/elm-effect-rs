@@ -73,7 +73,7 @@ fn kind() -> Gen<Kind> {
         (3, gens::constant(Kind::Compound)),
         (2, gens::constant(Kind::Parallel)),
         (1, gens::constant(Kind::Final)),
-        (1, gens::bool().map(|deep| Kind::History { deep })),
+        (3, gens::bool().map(|deep| Kind::History { deep })),
     ])
 }
 
@@ -383,7 +383,7 @@ fn ancestors(machine: &Value, node: &str) -> Vec<String> {
 /// Known, documented differences from upstream (docs/parity/conformance.md).
 /// A run that differs and contains one is counted under its name and passes,
 /// so the search goes on past it. `XSTATE_KNOWN=fail` turns them off.
-fn known(machine: &Value, _ours: &Value, _theirs: &Value) -> Option<&'static str> {
+fn known(machine: &Value, ours: &Value, theirs: &Value) -> Option<&'static str> {
     if std::env::var("XSTATE_KNOWN").is_ok_and(|v| v == "fail") {
         return None;
     }
@@ -399,6 +399,31 @@ fn known(machine: &Value, _ours: &Value, _theirs: &Value) -> Option<&'static str
     // `count = 1`); our actions run in order on the same context, so both
     // updates land (`count = 2`). Only possible when one of the sources
     // sits under a parallel state.
+    // X9 changes context and the trace, and through the guards how many
+    // eventless rounds run, but it never leaves a state set upstream cannot
+    // reach: a run whose leaves are not even a legal configuration is a bug,
+    // not X9 (this label once hid X10, a parallel state losing a region).
+    let leaves = |v: &Value| -> BTreeSet<String> {
+        v["leaves"]
+            .as_array()
+            .map(|l| {
+                l.iter()
+                    .filter_map(|s| s.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    if illegal(machine, &leaves(ours), ours["done"] == json!(true)).is_some() {
+        return None;
+    }
+    // X11: upstream itself ends in an illegal configuration: a region's
+    // transition leaves a parallel state while the parallel state's own
+    // transition targets one of its regions, and upstream re-enters that
+    // region without its parallel parent (leaves such as [s4, s5] with s5 a
+    // region of an inactive s0). Ours drops the parallel state's entry.
+    if illegal(machine, &leaves(theirs), theirs["done"] == json!(true)).is_some() {
+        return Some("x11-upstream-illegal-configuration");
+    }
     let parallel_ancestor = |n: &str| ancestors(machine, n).iter().any(|a| kind(a) == "parallel");
     let assigning = assigning_transitions(machine);
     if assigning.iter().enumerate().any(|(i, (a, ea))| {
@@ -819,4 +844,143 @@ fn known_plusthree(machine: &Value, ours: &Value, theirs: &Value) -> Option<&'st
 fn p3_tally() -> &'static Mutex<std::collections::BTreeMap<String, usize>> {
     static TALLY: OnceLock<Mutex<std::collections::BTreeMap<String, usize>>> = OnceLock::new();
     TALLY.get_or_init(Default::default)
+}
+
+/// Whether `leaves` is a legal configuration of `machine` (the fixture
+/// JSON): every leaf is an atomic or final state, exactly one top-level
+/// state is active, every active compound state has exactly one active
+/// child, and every active parallel state has all of its children active.
+/// `done` must hold exactly when a top-level final state is the only leaf.
+/// Returns the first broken rule.
+fn illegal(machine: &Value, leaves: &BTreeSet<String>, done: bool) -> Option<String> {
+    let states = machine["states"].as_object()?;
+    let kind = |s: &str| states[s]["type"].as_str().unwrap_or("atomic").to_string();
+    let parent = |s: &str| states[s]["parent"].as_str().map(str::to_string);
+    let children = |p: Option<&str>| -> Vec<String> {
+        states
+            .iter()
+            .filter(|(n, v)| v["parent"].as_str() == p && kind(n) != "history")
+            .map(|(n, _)| n.clone())
+            .collect()
+    };
+    let mut active = BTreeSet::new();
+    for leaf in leaves {
+        if !states.contains_key(leaf) {
+            return Some(format!("leaf {leaf} is not a state"));
+        }
+        let k = kind(leaf);
+        if matches!(k.as_str(), "compound" | "parallel" | "history") {
+            return Some(format!("leaf {leaf} is a {k} state"));
+        }
+        let mut at = Some(leaf.clone());
+        while let Some(s) = at {
+            at = parent(&s);
+            active.insert(s);
+        }
+    }
+    let top = children(None)
+        .into_iter()
+        .filter(|c| active.contains(c))
+        .count();
+    if top != 1 {
+        return Some(format!("{top} top-level states active"));
+    }
+    for s in &active {
+        let on = children(Some(s))
+            .into_iter()
+            .filter(|c| active.contains(c))
+            .count();
+        match kind(s).as_str() {
+            "compound" if on != 1 => return Some(format!("compound {s} has {on} active children")),
+            "parallel" if on != children(Some(s)).len() => {
+                return Some(format!("parallel {s} has {on} active regions"));
+            }
+            _ => {}
+        }
+    }
+    let final_top = leaves.len() == 1
+        && leaves
+            .iter()
+            .all(|l| parent(l).is_none() && kind(l) == "final");
+    if done != final_top {
+        return Some(format!("done is {done} with leaves {leaves:?}"));
+    }
+    None
+}
+
+/// Ours alone, no oracle: after the start and after every event the
+/// configuration is legal (see [`illegal`]). Runs everywhere, so a broken
+/// configuration fails plain `cargo test` too. The coverage targets make the
+/// run fail if the generator stops reaching parallel states, history or a
+/// finished machine.
+#[tear_pbt::test(runs = 1000)]
+fn generated_statecharts_keep_a_legal_configuration() {
+    property(plan(), |cx, plan| {
+        let machine = machine(&plan);
+        let Ok(config) = serde_json::from_value::<MachineConfig>(machine.clone()) else {
+            cx.filter(false);
+            return;
+        };
+        let Ok(built) = DynamicMachine::builder(config).try_build() else {
+            cx.filter(false);
+            return;
+        };
+        let states = machine["states"].as_object().expect("states");
+        let has = |t: &str| states.values().any(|v| v["type"] == json!(t));
+        if has("parallel") {
+            cx.collect("parallel");
+        }
+        if has("history") {
+            cx.collect("history");
+        }
+        let started = built.start(built.initial_context(), &DynamicEvent::new("xstate.init"));
+        let mut done = started.done;
+        let mut state = MachineState {
+            configuration: started.configuration,
+            history: started.history,
+            context: started.context,
+            armed: started.armed,
+        };
+        let check = |state: &MachineState<_, _>, done: bool, after: &str| {
+            let leaves: BTreeSet<String> = state.configuration.leaves().cloned().collect();
+            if let Some(why) = illegal(&machine, &leaves, done) {
+                panic!(
+                    "illegal configuration after {after}: {why}\n{}",
+                    json!({ "machine": machine, "events": events(&plan) })
+                );
+            }
+        };
+        check(&state, done, "start");
+        for (i, event) in events(&plan).iter().enumerate() {
+            let event: DynamicEvent = serde_json::from_value(event.clone()).expect("event");
+            let outcome = built.step_state(&state, &event);
+            done = outcome.done;
+            state = MachineState {
+                configuration: outcome.configuration,
+                history: outcome.history,
+                context: outcome.context,
+                armed: outcome.armed,
+            };
+            check(&state, done, &format!("event {i}"));
+        }
+        if done {
+            cx.collect("done");
+        }
+    })
+    .cover("parallel", 10.0)
+    .cover("history", 5.0)
+    .cover("done", 5.0)
+    .check();
+}
+
+/// Debugging aid: `XSD_CASE=case.json cargo test --test xstate_differential
+/// -- --ignored print_case` prints our answer for one `{machine, events}`.
+#[test]
+#[ignore = "debugging aid"]
+fn print_case() {
+    let path = std::env::var("XSD_CASE").expect("set XSD_CASE");
+    let case: Value =
+        serde_json::from_str(&std::fs::read_to_string(path).expect("case")).expect("json");
+    let events = case["events"].as_array().cloned().unwrap_or_default();
+    println!("{}", ours(&case["machine"], &events));
 }

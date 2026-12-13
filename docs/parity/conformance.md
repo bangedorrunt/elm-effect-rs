@@ -19,6 +19,8 @@ Evidence:
   `MemLog` and `FileLog` (with restarts) through appends, retries, zombie
   epochs, gaps, closes, append-and-close and compaction. Every reply is judged
   against the protocol table; both kernels must agree and survive reopen.
+  `tear test --plant-bug` turns on a planted bug (a close that answers
+  success without closing); CI requires the model to catch it.
 - `spec/durable_producer.spock`: the protocol (`upstream`) and our kernels
   (`ours`) as one spec. Both model-check the same safety invariants:
   exactly-once per triple, no holes within an epoch, epoch monotonicity,
@@ -74,6 +76,18 @@ Evidence:
   run on the pinned source) must agree on active leaves, `done`, context and
   the action trace. About 99% of generated runs agree outright; the rest
   differ only by a known difference below.
+- The same file checks our engine alone on 1,000 generated machines per run:
+  after the start and after every event the configuration must be legal
+  (every leaf atomic or final, one active top-level state, one active child
+  per active compound state, every region of an active parallel state), and
+  `done` must hold exactly when a top-level final state is the only leaf.
+  It needs no oracle, so plain `cargo test` runs it, and it requires that at
+  least 10% of machines have a parallel state, 5% history and 5% finish
+  (`cover`), so a generator change that stops reaching them fails the run.
+  The code from before X10's fix fails it on the first machines it tries.
+- A run that the X9 label would cover is still a failure when our leaves are
+  not a legal configuration, so the label cannot hide a broken state set
+  again (it hid X10).
 - The oracle and the fixture runner enqueue plain actions with `enq`, so
   they run in effect order. With that, upstream's order is exit, transition
   actions, entry, the same as our law L1.
@@ -110,12 +124,15 @@ pinned commit). Behaviour that changed for existing machines:
 | X5 | A reentering transition whose targets stay inside its source, the source being a region | Sibling regions were exited and re-entered too | Only the source subtree is exited and re-entered (fixture `reentering_inside_a_region_keeps_the_sibling_regions`) |
 | X6 | Transition selection under a parallel state | An ancestor's transition was dropped whenever a descendant took one | One transition per active leaf, then conflicts by exit set (fixture `an_ancestor_transition_still_fires_for_a_region_without_one`) |
 | X8 | Transitions declared on a final state | A final state never took any transition | A nested final state takes its `always` transitions; event and delayed transitions on a final state are still skipped and the event goes on to its ancestors; a top-level final state ends the machine before its `always` can fire (fixtures `a_nested_final_state_takes_its_always_transition`, `a_top_level_final_state_does_not_take_its_always_transition`, `a_nested_final_state_ignores_its_own_events_but_its_parent_answers`) |
+| X10 | On one event or eventless round, a region's transition leaves its parallel state while the parallel state's own transition targets one of its regions | The parallel state was re-entered with only one region (an illegal configuration), or the region was left active outside its parent | Both transitions' actions run, as upstream; the parallel state comes back with every region, in document order (fixture `a_region_leaving_its_parallel_state_beside_the_parallel_states_own_transition_keeps_every_region`), and when the region's transition leaves the parallel state for good, the other transition enters nothing |
 
 ### Divergences
 
 | Id | Case | Upstream (6.0.0-beta.12) | Ours | Status |
 |---|---|---|---|---|
 | X9 | Two transitions in one microstep both update context (possible only under a parallel state) | Each transition's context patch is computed from the snapshot the microstep started from, and the last patch wins | Actions run in order on one context, so every update lands | Needs a decision: our actions take `&mut C`, so matching upstream means patch-style actions |
+
+| X11 | The X10 case where the region's transition leaves the parallel state for a state outside it | Re-enters the targeted region without its parallel parent, an illegal configuration (leaves such as `[s4, s5]` with `s5` a region of an inactive `s0`), then may take another eventless round from there | Enters only the outside target, a legal configuration | Upstream bug; ours kept |
 
 Each has a matching branch in `known` in the differential;
 `XSTATE_KNOWN=fail` makes them fail again.

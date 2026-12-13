@@ -65,6 +65,13 @@ jobs:
       - name: Tear model tests
         run: tear test conformance/Cargo.toml --runs 1000
 
+      - name: The Tear model catches its planted bug
+        run: |
+          if tear test conformance/Cargo.toml --plant-bug --runs 300; then
+            echo "the planted bug (a close that does not close) went unnoticed" >&2
+            exit 1
+          fi
+
       - name: Lints
         run: |
           cargo clippy --manifest-path conformance/Cargo.toml --all-targets -- -D warnings
