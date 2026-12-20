@@ -29,6 +29,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keep running transition actions in order on the live context unless they
   opt in with `MachineBuilder::context_patches(merge)`.
 
+### Fixed
+
+- `concurrency::all` and `partition` with `Bounded(n)`: a failure while
+  bodies were still queued waited out the 30 second fan-out deadline and
+  returned a "timed out" defect in place of the failure. The wait now ends
+  once no body is running.
+
 ## [0.4.4] - 2026-11-24
 
 ### Added

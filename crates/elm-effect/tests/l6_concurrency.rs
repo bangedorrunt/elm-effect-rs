@@ -197,3 +197,57 @@ fn for_each_bounded_respects_the_bound() {
         "a bound of 2 must never run more than two at once"
     );
 }
+
+/// A failure with bodies still queued ends the run at once. The wait used to
+/// count answers up to the number of bodies, so the queued ones that never
+/// start kept it waiting out its 30 second deadline, which then replaced the
+/// failure with a "timed out" defect.
+#[test]
+fn bounded_all_failure_with_queued_bodies_returns_the_failure_at_once() {
+    let rt = Runtime::new();
+    let queued_ran = Arc::new(AtomicBool::new(false));
+    let probe = queued_ran.clone();
+    let started = std::time::Instant::now();
+    let exit = all(
+        &rt,
+        vec![
+            Box::new(|_: &Ctx| Exit::<i32, String>::Failure(Cause::fail("boom".into())))
+                as concurrency::Body<i32, String>,
+            Box::new(move |_: &Ctx| {
+                probe.store(true, Ordering::SeqCst);
+                Exit::succeed(2)
+            }),
+        ],
+        Concurrency::Bounded(1),
+    );
+    assert_eq!(exit, Exit::Failure(Cause::fail("boom".to_string())));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the failure waited out the fan-out deadline"
+    );
+    assert!(
+        !queued_ran.load(Ordering::SeqCst),
+        "a queued body ran after the failure"
+    );
+}
+
+/// `partition` stops on a defect the same way, and had the same wait.
+#[test]
+fn bounded_partition_defect_with_queued_bodies_returns_the_defect_at_once() {
+    let rt = Runtime::new();
+    let started = std::time::Instant::now();
+    let exit = concurrency::partition(
+        &rt,
+        vec![
+            Box::new(|_: &Ctx| Exit::<i32, String>::Failure(Cause::die(Defect::new("bad"))))
+                as concurrency::Body<i32, String>,
+            Box::new(|_: &Ctx| Exit::succeed(2)),
+        ],
+        Concurrency::Bounded(1),
+    );
+    assert_eq!(exit, Exit::Failure(Cause::die(Defect::new("bad"))));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the defect waited out the fan-out deadline"
+    );
+}

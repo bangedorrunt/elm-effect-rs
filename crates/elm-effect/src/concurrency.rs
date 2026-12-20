@@ -135,9 +135,10 @@ where
         spawn_one(&mut pending, &mut live);
     }
     let mut results: Vec<Option<A>> = (0..total).map(|_| None).collect();
-    let mut finished = 0;
     let mut failure: Option<Cause<E>> = None;
-    while finished < total {
+    // The wait ends when no body is left running, not after `total` answers:
+    // after a failure the queued bodies never start, so they never answer.
+    while !live.is_empty() {
         match rx.recv_timeout(deadline) {
             Ok(Done::Ok(index, a)) => {
                 // Join rather than drop: a body reports over the channel
@@ -160,7 +161,6 @@ where
                     results[index] = Some(a);
                     spawn_one(&mut pending, &mut live);
                 }
-                finished += 1;
             }
             Ok(Done::Failed(index, cause)) => {
                 // Same join, same reason: the failing body's own cleanup runs
@@ -182,7 +182,6 @@ where
                         handle.interrupt_unsafe();
                     }
                 }
-                finished += 1;
             }
             Err(_) => {
                 // Stalled wait: name the missing bodies, interrupt the live,
@@ -201,10 +200,6 @@ where
                 ))));
             }
         }
-    }
-    // Reap every fiber so no task outlives the call.
-    for handle in live.into_values() {
-        handle.join();
     }
     match failure {
         Some(cause) => Exit::Failure(cause),
@@ -966,9 +961,10 @@ where
     }
     let mut passes: Vec<Option<A>> = (0..total).map(|_| None).collect();
     let mut fails: Vec<Option<E>> = (0..total).map(|_| None).collect();
-    let mut finished = 0;
     let mut failure: Option<Cause<E>> = None;
-    while finished < total {
+    // As in `all_bounded`: queued bodies never start after a failure, so the
+    // wait ends when none is left running.
+    while !live.is_empty() {
         match rx.recv_timeout(deadline) {
             Ok(Done::Ok(index, a)) => {
                 live.remove(&index);
@@ -976,7 +972,6 @@ where
                     passes[index] = Some(a);
                     spawn_one(&mut pending, &mut live);
                 }
-                finished += 1;
             }
             Ok(Done::Failed(index, cause)) => {
                 live.remove(&index);
@@ -996,7 +991,6 @@ where
                         }
                     }
                 }
-                finished += 1;
             }
             Err(_) => {
                 // Stalled wait: name the missing bodies, interrupt the live,
