@@ -219,7 +219,19 @@ Evidence:
   `Fail`, `Die` and `Interrupt` reason, in order) and the trace of handlers
   and finalizers that ran must agree. 500 programs per run in CI, several
   2,000-program nightly runs clean with no known differences; with the pre-fix
-  `effect.rs` it fails within a few dozen programs.
+  `effect.rs` it fails within a few dozen programs. Defects use their own
+  words (`x`, `y`, `z`), apart from the typed errors (`a`, `b`, `c`): Effect's
+  elected `Die` keeps the raw error and so equals a `die` of the same string,
+  while ours renders the error with `Debug`.
+- The same file's `fan_outs_agree_with_effect` (Effect #12054, on Effect main
+  at 9446615 after 4.2.1): `Effect.all` over two or three children, each a
+  generated program behind a spaced sleep, unbounded or bounded to one or two,
+  some children uninterruptible as a whole. The sleeps make Effect fork every
+  child and fix the order they finish in. Exit and trace must agree, so
+  fail-fast, skipped queued children, joined cleanups and the failures a
+  stopped child still raises are all checked. 120 per run; clean against
+  both 4.2.1 and 9446615. With the old fan-out (siblings' failures dropped)
+  it fails at once.
 
 ### Fixed
 
@@ -233,6 +245,17 @@ Evidence:
 | E6 | `result` on a cause with more than one reason | Treated as a defect | Gives `Err` of the first `Fail` unless the cause holds a `Die`, matching `Effect.result` |
 | E7 (was ED1) | A cause holding both a `Die` and a `Fail`: a release or `on_exit` finalizer that fails after a defect, a typed failure whose finalizer dies, every `race_all` racer failing with a defect among them, a parallel batch whose failing body's cleanup dies, and `catch`/`result` on such a cause | The `Fail` stayed typed, so a later `map_err` still mapped it | Every `Fail` becomes a `Die` (`Cause::elect_defects`, message is the error's `Debug`), as `causeElectDefects` does, so later error handlers skip it (`tests/defect_election.rs`). Error types used with `catch`, the `on_exit`/`on_error` family, `acquire_use_release`, `or_else_succeed`, `first_success_of`, `race_all`, the `concurrency` fan-outs, metric `track*` and the stream pulls built on them now need `Debug` |
 
+| E8 | `concurrency::all` and `partition` with `Bounded(n)`, a body failing while others are still queued | Waited out the 30 second fan-out deadline and failed with a "timed out" defect | Returns the failure as soon as the running bodies have stopped (`bounded_all_failure_with_queued_bodies_returns_the_failure_at_once`) |
+| E9 | A sibling that still fails while a fan-out stops it (a typed failure from an uninterruptible region, a cleanup that dies), in `Effect::all`, `concurrency::all`, `all_in`, `for_each` and `for_each_in` (Effect #12054) | Its typed failure was dropped; only cleanup defects were appended, without election | Its reasons other than the interrupt it was sent join the cause with `Cause.combine`, then defects are elected (`Cause::absorb_sibling`); queued bodies never start and stopped siblings are joined first (`tests/effect_fan_out.rs`, `l6_concurrency.rs`). These fan-outs now need `E: PartialEq + Debug` |
+| E10 | `catch_cause` on `Effect::interrupt()` inside an uninterruptible region while an outside interrupt is pending | Skipped the handler | Runs it: Effect skips recovery handlers only while the fiber is interruptible (`catch_cause_still_runs_in_a_masked_region_with_an_interrupt_pending`; found by the fan-out differential) |
+| E11 | `Cause::combine` when `self` already holds equal reasons | Kept `self`'s duplicates | Dedups across both lists, as `causeCombine` does (found by the fan-out differential) |
+
 ### Divergences
 
 None left in the generated programs. (ED1 is fixed as E7.)
+
+Not covered by the differential: Effect settles an `all`/`forEach` item that
+completes synchronously before forking the next, so an item that fails at
+once keeps later items from starting. Ours starts up to the bound at once,
+so such siblings start and are then stopped; the fan-out differential puts a
+sleep in front of every child for this reason.

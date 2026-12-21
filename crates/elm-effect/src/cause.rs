@@ -198,6 +198,28 @@ impl<E> Cause<E> {
     pub fn append_defects(&mut self, defects: Vec<Defect>) {
         self.reasons.extend(defects.into_iter().map(Reason::Die));
     }
+
+    /// Fold a sibling's exit into a fan-out's terminal cause, as Effect 4's
+    /// concurrent `all`/`forEach` do once the first failure has stopped the
+    /// batch: the sibling's interrupts are dropped (they are the stop the
+    /// fan-out sent), whatever else it failed with joins the cause
+    /// (`Cause.combine`), and defects are elected. A sibling with nothing but
+    /// interrupts leaves the cause as it was.
+    #[must_use]
+    pub fn absorb_sibling(self, sibling: Cause<E>) -> Self
+    where
+        E: std::fmt::Debug + PartialEq,
+    {
+        let reasons: Vec<_> = sibling
+            .reasons
+            .into_iter()
+            .filter(|reason| !is_interrupt_reason(reason))
+            .collect();
+        if reasons.is_empty() {
+            return self;
+        }
+        self.combine(Cause::from_reasons(reasons)).elect_defects()
+    }
 }
 
 impl<E> Cause<E> {
@@ -460,21 +482,30 @@ impl<E, D> Cause<E, D> {
     }
 
     /// `Cause.combine`: merge two causes. The tag dedups reasons by
-    /// (Equal, Hash); a `Vec`'s `PartialEq` is the same observable rule, so
-    /// unequal reasons never merge, an equal one does, and the first
-    /// occurrence keeps its place. Combining with an empty cause returns the
-    /// other unchanged, and mixed reason kinds all land in one flat list.
+    /// (Equal, Hash) across both lists, `self`'s own included; `PartialEq` is
+    /// the same observable rule, so unequal reasons never merge, an equal one
+    /// does, and the first occurrence keeps its place. Combining with an
+    /// empty cause returns the other unchanged, and mixed reason kinds all
+    /// land in one flat list.
     pub fn combine(self, other: Self) -> Self
     where
         E: PartialEq,
         D: PartialEq,
     {
-        let mut reasons = self.reasons;
-        for reason in other.reasons {
-            if !reasons.contains(&reason) {
-                reasons.push(reason);
+        // As upstream, a side with no reasons leaves the other's list as it is.
+        let reasons = if other.reasons.is_empty() {
+            self.reasons
+        } else if self.reasons.is_empty() {
+            other.reasons
+        } else {
+            let mut reasons: Vec<Reason<E, D>> = Vec::new();
+            for reason in self.reasons.into_iter().chain(other.reasons) {
+                if !reasons.contains(&reason) {
+                    reasons.push(reason);
+                }
             }
-        }
+            reasons
+        };
         let mut annotations = self.annotations;
         annotations.extend(other.annotations);
         Self {

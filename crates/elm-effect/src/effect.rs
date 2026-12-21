@@ -232,8 +232,12 @@ where
         match inner.run_sync_with(&services) {
             Ok(value) => Ok(value),
             Err(cause) => {
+                // An interrupt from outside skips the handler only where it
+                // can land: inside an uninterruptible region Effect 4 still
+                // offers the cause to `catchCause`.
                 if cause.is_interrupted()
-                    && ambient_fiber(&services).is_some_and(|fiber| fiber.is_interrupted())
+                    && ambient_fiber(&services)
+                        .is_some_and(|fiber| fiber.is_interrupted() && !fiber.is_masked())
                 {
                     return Err(cause);
                 }
@@ -708,8 +712,11 @@ struct FanOut<A: Send + 'static, E: Send + 'static, R: Requirement> {
     marker: PhantomData<fn() -> (A, E, R)>,
 }
 
-impl<A: Send + 'static, E: Send + 'static, R: Requirement> ErasedStep<Vec<A>, E>
-    for FanOut<A, E, R>
+impl<A, E, R> ErasedStep<Vec<A>, E> for FanOut<A, E, R>
+where
+    A: Send + 'static,
+    E: std::fmt::Debug + PartialEq + Send + 'static,
+    R: Requirement,
 {
     fn run_erased(self: Box<Self>, scope: &crate::service::Services) -> Result<Vec<A>, Cause<E>> {
         let Self {
@@ -780,11 +787,14 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> ErasedStep<Vec<A>, E>
             if finished == total {
                 break;
             }
-            let done: Vec<usize> = live
+            let mut done: Vec<usize> = live
                 .iter()
                 .filter(|(_, handle)| handle.is_done())
                 .map(|(index, _)| *index)
                 .collect();
+            // Children that ended in the same turn are read in input order,
+            // so which one's failure comes first does not depend on hashing.
+            done.sort_unstable();
             if done.is_empty() {
                 // Child completion and an interrupt both notify this signal,
                 // so this parks until the next answer, not a poll tick.
@@ -808,17 +818,22 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> ErasedStep<Vec<A>, E>
                             spawn_one(&mut pending, &mut live, &fiber, &services);
                         }
                     }
-                    Exit::Failure(mut cause) => {
-                        // Fail fast: stop every live sibling, then wait for
-                        // their releases before returning the first failure.
+                    Exit::Failure(cause) => {
+                        // Fail fast: stop every live sibling and wait for
+                        // their releases. A sibling that still fails while it
+                        // stops joins the cause (Effect 4's fan-out keeps its
+                        // failures, not the interrupt it was sent).
                         for handle in live.values() {
                             handle.interrupt_unsafe();
                         }
-                        for (_, handle) in live.drain() {
-                            if let Exit::Failure(tail) = handle.join() {
-                                cause.append_defects(tail.defects().into_iter().cloned().collect());
+                        let mut siblings: Vec<_> = live.drain().collect();
+                        siblings.sort_unstable_by_key(|(index, _)| *index);
+                        let cause = siblings.into_iter().fold(cause, |cause, (_, handle)| {
+                            match handle.join() {
+                                Exit::Failure(sibling) => cause.absorb_sibling(sibling),
+                                Exit::Success(_) => cause,
                             }
-                        }
+                        });
                         return Err(cause);
                     }
                 }
@@ -1888,12 +1903,19 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
     ///
     /// Concurrency is [`Concurrency`](crate::Concurrency): `Sequential` runs
     /// one child at a time, `Bounded(n)` keeps at most `n` alive, and
-    /// `Unbounded` starts every child at once. Child failures are not merged
-    /// into the winner's cause; only its own cleanup defects are.
+    /// `Unbounded` starts every child at once. A sibling that still fails
+    /// while it is being stopped (a typed failure from an uninterruptible
+    /// region, or a cleanup that dies) joins the first failure's cause, as in
+    /// Effect 4; the interrupt it was sent does not, and defects are elected
+    /// ([`Cause::absorb_sibling`]). Merging the two is `Cause::combine`, so
+    /// `E: PartialEq`, and electing renders the error, so `E: Debug`.
     pub fn all(
         effects: Vec<Effect<A, E, R>>,
         concurrency: crate::concurrency::Concurrency,
-    ) -> Effect<Vec<A>, E, R> {
+    ) -> Effect<Vec<A>, E, R>
+    where
+        E: std::fmt::Debug + PartialEq,
+    {
         let env = crate::service::empty_services();
         Effect::suspend_op(
             FanOut {
@@ -1911,7 +1933,10 @@ impl<A: Send + 'static, E: Send + 'static, R: Requirement> Effect<A, E, R> {
     pub fn all_discard(
         effects: Vec<Effect<A, E, R>>,
         concurrency: crate::concurrency::Concurrency,
-    ) -> Effect<(), E, R> {
+    ) -> Effect<(), E, R>
+    where
+        E: std::fmt::Debug + PartialEq,
+    {
         Effect::all(effects, concurrency).map(|_| ())
     }
 

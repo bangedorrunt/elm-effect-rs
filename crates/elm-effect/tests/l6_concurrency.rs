@@ -251,3 +251,93 @@ fn bounded_partition_defect_with_queued_bodies_returns_the_defect_at_once() {
         "the defect waited out the fan-out deadline"
     );
 }
+
+// Effect #12054: once the first failure stops a fan-out, a sibling that still
+// fails while it stops joins the cause (minus the interrupt it was sent). The
+// detached `all`, the in-fiber `all_in` and `for_each_in` all keep it.
+
+/// Bodies for the case: index 0 fails "first" once index 1 is running; index
+/// 1 ignores the interrupt for 100 ms (as an uninterruptible region would)
+/// and then fails "sibling"; index 2 waits to be interrupted.
+fn stopping_siblings(item: usize, ctx: &Ctx, up: &AtomicBool) -> Exit<i32, String> {
+    match item {
+        0 => {
+            while !up.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Exit::Failure(Cause::fail("first".to_owned()))
+        }
+        1 => {
+            up.store(true, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            Exit::Failure(Cause::fail("sibling".to_owned()))
+        }
+        _ => {
+            while !ctx.is_interrupted() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Exit::Failure(Cause::interrupt(None))
+        }
+    }
+}
+
+fn expected_stopping_cause() -> Exit<Vec<i32>, String> {
+    Exit::Failure(Cause::from_reasons(vec![
+        Reason::Fail("first".to_owned()),
+        Reason::Fail("sibling".to_owned()),
+    ]))
+}
+
+#[test]
+fn detached_all_keeps_a_sibling_failure_raised_while_stopping() {
+    let rt = Runtime::new();
+    let up = Arc::new(AtomicBool::new(false));
+    let bodies: Vec<concurrency::Body<i32, String>> = (0..3)
+        .map(|item| {
+            let up = Arc::clone(&up);
+            Box::new(move |ctx: &Ctx| stopping_siblings(item, ctx, &up))
+                as concurrency::Body<i32, String>
+        })
+        .collect();
+    assert_eq!(
+        all(&rt, bodies, Concurrency::Unbounded),
+        expected_stopping_cause()
+    );
+}
+
+#[test]
+fn all_in_keeps_a_sibling_failure_raised_while_stopping() {
+    let rt = Runtime::new();
+    let up = Arc::new(AtomicBool::new(false));
+    let bodies: Vec<concurrency::Body<i32, String>> = (0..3)
+        .map(|item| {
+            let up = Arc::clone(&up);
+            Box::new(move |ctx: &Ctx| stopping_siblings(item, ctx, &up))
+                as concurrency::Body<i32, String>
+        })
+        .collect();
+    let exit = rt
+        .fork_detach_with(
+            move |ctx| concurrency::all_in(ctx, bodies, Concurrency::Unbounded),
+            ForkOpts::immediate(),
+        )
+        .join();
+    assert_eq!(exit, expected_stopping_cause());
+}
+
+#[test]
+fn for_each_in_keeps_a_sibling_failure_raised_while_stopping() {
+    let rt = Runtime::new();
+    let up = Arc::new(AtomicBool::new(false));
+    let exit = rt
+        .fork_detach_with(
+            move |ctx| {
+                concurrency::for_each_in(ctx, vec![0, 1, 2], Concurrency::Unbounded, move |i, c| {
+                    stopping_siblings(i, c, &up)
+                })
+            },
+            ForkOpts::immediate(),
+        )
+        .join();
+    assert_eq!(exit, expected_stopping_cause());
+}

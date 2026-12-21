@@ -150,3 +150,124 @@ fn interrupting_the_parent_stops_the_children_and_runs_their_releases() {
     );
     rt.dispose();
 }
+
+// Effect #12054 (Effect 4, `Effect.all`/`forEach`): once the first failure
+// stops the batch, a sibling that still fails while it stops joins the cause.
+// Its interrupt does not, equal failures merge, and defects are elected.
+
+/// A sibling that is busy in an uninterruptible region when the batch stops:
+/// it finishes the region and then fails with `error`.
+fn stubborn_sibling(started: &Arc<AtomicBool>, error: &str) -> Effect<u32, String> {
+    let started = Arc::clone(started);
+    let error = error.to_owned();
+    Effect::sync(move || {
+        started.store(true, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    })
+    .flat_map(move |()| Effect::<u32, String>::fail(error))
+    .uninterruptible()
+}
+
+/// Fails with `error` once the sibling is inside its uninterruptible region.
+fn fails_after(started: &Arc<AtomicBool>, error: &str) -> Effect<u32, String> {
+    let started = Arc::clone(started);
+    let error = error.to_owned();
+    Effect::sync(move || {
+        while !started.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    })
+    .flat_map(move |()| Effect::<u32, String>::fail(error))
+}
+
+fn reasons(exit: Exit<Vec<u32>, String>) -> Vec<elm_effect::Reason<String>> {
+    match exit {
+        Exit::Failure(cause) => cause.reasons,
+        Exit::Success(values) => panic!("expected the batch to fail, got {values:?}"),
+    }
+}
+
+#[test]
+fn a_sibling_failing_while_it_stops_joins_the_cause() {
+    let started = Arc::new(AtomicBool::new(false));
+    let exit = Runtime::run(Effect::all(
+        vec![
+            fails_after(&started, "first"),
+            stubborn_sibling(&started, "sibling"),
+        ],
+        Concurrency::Unbounded,
+    ));
+    assert_eq!(
+        reasons(exit),
+        vec![
+            elm_effect::Reason::Fail("first".to_owned()),
+            elm_effect::Reason::Fail("sibling".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn an_equal_sibling_failure_merges_and_a_stopped_sibling_adds_no_interrupt() {
+    let started = Arc::new(AtomicBool::new(false));
+    let exit = Runtime::run(Effect::all(
+        vec![
+            fails_after(&started, "boom"),
+            stubborn_sibling(&started, "boom"),
+            Effect::<u32, String>::never(),
+        ],
+        Concurrency::Unbounded,
+    ));
+    assert_eq!(
+        reasons(exit),
+        vec![elm_effect::Reason::Fail("boom".to_owned())]
+    );
+}
+
+#[test]
+fn a_sibling_cleanup_that_dies_elects_the_failure_to_a_defect() {
+    let started = Arc::new(AtomicBool::new(false));
+    let up = Arc::clone(&started);
+    let sibling = Effect::<(), String>::sync(move || up.store(true, Ordering::SeqCst))
+        .flat_map(|()| Effect::<u32, String>::never())
+        .ensuring(|| panic!("cleanup died"));
+    let exit = Runtime::run(Effect::all(
+        vec![fails_after(&started, "first"), sibling],
+        Concurrency::Unbounded,
+    ));
+    let reasons = reasons(exit);
+    assert_eq!(
+        reasons.len(),
+        2,
+        "the failure and the cleanup's defect: {reasons:?}"
+    );
+    assert!(
+        reasons
+            .iter()
+            .all(|r| matches!(r, elm_effect::Reason::Die(_))),
+        "a defect elects the typed failure: {reasons:?}"
+    );
+}
+
+#[test]
+fn bounded_fan_out_skips_queued_effects_after_a_failure() {
+    let ran = Arc::new(AtomicBool::new(false));
+    let probe = Arc::clone(&ran);
+    let exit = Runtime::run(Effect::all(
+        vec![
+            Effect::<u32, String>::fail("boom".to_owned()),
+            Effect::sync(move || {
+                probe.store(true, Ordering::SeqCst);
+                1
+            }),
+        ],
+        Concurrency::Bounded(1),
+    ));
+    assert_eq!(
+        reasons(exit),
+        vec![elm_effect::Reason::Fail("boom".to_owned())]
+    );
+    assert!(
+        !ran.load(Ordering::SeqCst),
+        "a queued effect ran after the failure"
+    );
+}

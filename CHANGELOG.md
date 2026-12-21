@@ -29,8 +29,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keep running transition actions in order on the live context unless they
   opt in with `MachineBuilder::context_patches(merge)`.
 
+- Fan-out sibling failures, as Effect #12054 (E9 in
+  `docs/parity/conformance.md`): when `Effect::all`, `concurrency::all`,
+  `all_in`, `for_each` or `for_each_in` stops on its first failure, a sibling
+  that still fails while it stops (a typed failure from an uninterruptible
+  region, a cleanup that dies) joins the cause, minus the interrupt it was
+  sent, and defects are elected. New `Cause::absorb_sibling`.
+  Migration: these fan-outs now need `E: PartialEq + Debug` (merging is
+  `Cause::combine`).
+- `Cause::combine` dedups `self`'s own repeated reasons too, as
+  `causeCombine` does (E11).
+
 ### Fixed
 
+- `catch_cause` inside an uninterruptible region now runs its handler for
+  an interrupt cause even with an outside interrupt pending, as Effect does
+  (E10).
 - `concurrency::all` and `partition` with `Bounded(n)`: a failure while
   bodies were still queued waited out the 30 second fan-out deadline and
   returned a "timed out" defect in place of the failure. The wait now ends

@@ -28,7 +28,14 @@ type P =
   | { k: 'acquireUseRelease'; acquire: P; use: P; l: string; releaseFails: boolean }
   | { k: 'uninterruptible'; p: P }
   | { k: 'result'; p: P }
-  | { k: 'firstSuccessOf'; ps: P[] };
+  | { k: 'firstSuccessOf'; ps: P[] }
+  | { k: 'all'; cs: Child[]; concurrency: number | 'unbounded' };
+
+// A fan-out child: it sleeps `ms` first, so Effect forks every child (an item
+// that completes synchronously is settled without forking), then runs `p`. A
+// stubborn child is uninterruptible as a whole, so it finishes after the
+// batch stops it.
+type Child = { ms: number; stubborn: boolean; p: P };
 
 function kind(exit: any): string {
   if (Exit.isSuccess(exit)) return 'success';
@@ -74,6 +81,13 @@ function build(p: P, trace: string[]): any {
       return Effect.map(Effect.result(build(p.p, trace)), (r: any) =>
         r._tag === 'Success' ? r.success : -r.failure.length);
     case 'firstSuccessOf': return Effect.firstSuccessOf(p.ps.map((q) => build(q, trace)));
+    case 'all':
+      return Effect.map(
+        Effect.all(p.cs.map((c) => {
+          const child = Effect.flatMap(Effect.sleep(c.ms), () => build(c.p, trace));
+          return c.stubborn ? Effect.uninterruptible(child) : child;
+        }), { concurrency: p.concurrency }),
+        (xs: number[]) => xs.reduce((a, b) => a + b, 0));
   }
 }
 
@@ -83,11 +97,11 @@ function reason(r: any): string {
   return 'interrupt';
 }
 
-function answer(line: string) {
+async function answer(line: string) {
   try {
     const program = JSON.parse(line);
     const trace: string[] = [];
-    const exit = Effect.runSyncExit(build(program, trace));
+    const exit = await Effect.runPromiseExit(build(program, trace));
     const out = Exit.isSuccess(exit)
       ? { ok: exit.value }
       : { reasons: exit.cause.reasons.map(reason) };
@@ -99,5 +113,5 @@ function answer(line: string) {
 
 const lines = readline.createInterface({ input: process.stdin });
 for await (const line of lines) {
-  if (line.trim()) process.stdout.write(JSON.stringify(answer(line)) + '\n');
+  if (line.trim()) process.stdout.write(JSON.stringify(await answer(line)) + '\n');
 }

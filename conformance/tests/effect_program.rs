@@ -18,7 +18,9 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use elm_effect::{Defect, Effect, Exit, Reason, Runtime};
+use elm_effect::{
+    Clock, ClockImpl, Concurrency, Cons, Defect, Effect, Exit, Reason, Runtime, SystemClock,
+};
 use serde_json::{Value, json};
 use tear_pbt::prelude::*;
 
@@ -48,10 +50,37 @@ enum P {
     Uninterruptible(Box<P>),
     Result(Box<P>),
     FirstSuccessOf(Vec<P>),
+    /// `Effect.all` over `children`, summing their values. `None` is
+    /// unbounded concurrency.
+    All(Vec<FanChild>, Option<usize>),
 }
+
+/// One fan-out child: sleep `ms`, then run `p`. The sleep makes Effect fork
+/// every child (it settles an item that completes synchronously without
+/// forking), and the delays are spaced so the children finish in a fixed
+/// order on both runtimes. A stubborn child is uninterruptible as a whole, so
+/// it runs to its end after the batch has stopped it.
+#[derive(Clone, Debug)]
+struct FanChild {
+    ms: u64,
+    stubborn: bool,
+    p: P,
+}
+
+/// Child delays, superincreasing with wide gaps: any two chains of them end
+/// at least 50 ms apart, whatever the bound, so completion order is fixed.
+const CHILD_MS: [u64; 3] = [30, 80, 160];
 
 fn word() -> Gen<String> {
     gens::one_of(["a", "b", "c"].map(|w| gens::constant(w.to_owned())))
+}
+
+/// Defect messages are their own words, so a typed failure elected to a
+/// defect never equals a defect by accident. Effect's elected `Die` keeps the
+/// raw error value and dedups against a `die` of the same string, while ours
+/// renders the error with `Debug`, and that coincidence is not a behaviour.
+fn defect_word() -> Gen<String> {
+    gens::one_of(["x", "y", "z"].map(|w| gens::constant(w.to_owned())))
 }
 
 fn label() -> Gen<String> {
@@ -62,7 +91,7 @@ fn leaf() -> Gen<P> {
     gens::frequency([
         (3, gens::i64_range(0..=9).map(P::Succeed)),
         (3, word().map(P::Fail)),
-        (2, word().map(P::Die)),
+        (2, defect_word().map(P::Die)),
         (1, gens::constant(P::Interrupt)),
     ])
 }
@@ -135,6 +164,25 @@ fn program(depth: u32) -> Gen<P> {
     ])
 }
 
+/// A fan-out over 2 or 3 children whose bodies are ordinary generated
+/// programs (no nested fan-out, which would only add waiting).
+fn fan_out() -> Gen<P> {
+    let child = || gens::tuple((gens::bool(), program(2)));
+    let concurrency = gens::one_of([
+        gens::constant(None),
+        gens::constant(Some(1)),
+        gens::constant(Some(2)),
+    ]);
+    gens::tuple((gens::vec(child(), 2..=3), concurrency)).map(|(children, concurrency)| {
+        let children = children
+            .into_iter()
+            .zip(CHILD_MS)
+            .map(|((stubborn, p), ms)| FanChild { ms, stubborn, p })
+            .collect();
+        P::All(children, concurrency)
+    })
+}
+
 fn to_json(p: &P) -> Value {
     match p {
         P::Succeed(n) => json!({ "k": "succeed", "n": n }),
@@ -173,6 +221,17 @@ fn to_json(p: &P) -> Value {
         P::FirstSuccessOf(ps) => {
             json!({ "k": "firstSuccessOf", "ps": ps.iter().map(to_json).collect::<Vec<_>>() })
         }
+        P::All(children, concurrency) => json!({
+            "k": "all",
+            "cs": children
+                .iter()
+                .map(|c| json!({ "ms": c.ms, "stubborn": c.stubborn, "p": to_json(&c.p) }))
+                .collect::<Vec<_>>(),
+            "concurrency": match concurrency {
+                Some(n) => json!(n),
+                None => json!("unbounded"),
+            },
+        }),
     }
 }
 
@@ -284,6 +343,29 @@ fn build(p: &P, trace: &Trace) -> Effect<i64, String> {
         P::FirstSuccessOf(ps) => {
             Effect::first_success_of(ps.iter().map(|q| build(q, trace)).collect())
         }
+        P::All(children, concurrency) => {
+            let effects = children
+                .iter()
+                .map(|c| {
+                    let body = build(&c.p, trace);
+                    let child = Effect::<(), String, Cons<Clock, ()>>::sleep(
+                        elm_effect::Duration::from_millis(c.ms),
+                    )
+                    .provide::<Clock, ()>(Arc::new(SystemClock) as Arc<dyn ClockImpl>)
+                    .flat_map(move |()| body);
+                    if c.stubborn {
+                        child.uninterruptible()
+                    } else {
+                        child
+                    }
+                })
+                .collect();
+            let concurrency = match concurrency {
+                Some(n) => Concurrency::Bounded(*n),
+                None => Concurrency::Unbounded,
+            };
+            Effect::all(effects, concurrency).map(|values| values.iter().sum())
+        }
     }
 }
 
@@ -372,6 +454,27 @@ fn generated_programs_agree_with_effect() {
             "failure"
         });
         assert_eq!(ours, theirs, "programs disagree on\n{}", to_json(&p));
+    })
+    .check();
+}
+
+/// Effect.all fan-outs (Effect #12054): fail-fast, queued children skipped,
+/// stopped siblings joined, and the failures a stopped sibling still raises
+/// (a stubborn child finishing its uninterruptible run) folded into the cause.
+/// Fewer runs than above: each case waits out real child delays.
+#[tear_pbt::test(runs = 120)]
+fn fan_outs_agree_with_effect() {
+    let Some(oracle) = oracle() else { return };
+    property(fan_out(), |cx, p| {
+        let theirs = upstream(oracle, &p);
+        let ours = ours(&p);
+        let reasons = ours["exit"]["reasons"].as_array().map_or(0, Vec::len);
+        cx.collect(match reasons {
+            0 => "success",
+            1 => "one reason",
+            _ => "several reasons",
+        });
+        assert_eq!(ours, theirs, "fan-outs disagree on\n{}", to_json(&p));
     })
     .check();
 }

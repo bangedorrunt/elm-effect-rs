@@ -1080,3 +1080,26 @@ fn stack_trace_services_exist_as_context_tags() {
         "effect/Cause/InterruptorStackTrace"
     );
 }
+
+#[test]
+fn absorb_sibling_keeps_failures_drops_interrupts_and_elects_defects() {
+    let first: Cause<String> = Cause::fail("a".to_owned());
+    // Interrupts only: the cause is unchanged.
+    assert_eq!(first.clone().absorb_sibling(Cause::interrupt(None)), first);
+    // A typed failure joins; an equal one merges.
+    let both = first.clone().absorb_sibling(Cause::from_reasons(vec![
+        Reason::Fail("b".to_owned()),
+        Reason::Interrupt { fiber_id: None },
+    ]));
+    assert_eq!(
+        both.reasons,
+        vec![Reason::Fail("a".to_owned()), Reason::Fail("b".to_owned())]
+    );
+    assert_eq!(
+        first.clone().absorb_sibling(Cause::fail("a".to_owned())),
+        first
+    );
+    // A defect elects every typed failure.
+    let died = first.absorb_sibling(Cause::die(Defect::new("boom")));
+    assert!(died.has_dies() && !died.has_fails(), "{died:?}");
+}

@@ -1329,7 +1329,11 @@ fn an_interrupt_keeps_a_sibling_failure_that_was_already_recorded() {
                 std::thread::sleep(Duration::from_millis(1));
             }
             body_cleanup.complete(());
-            body_release.wait();
+            // Poll, not `wait`: a wait the parent's interrupt cuts short is a
+            // defect, and a defect would elect the recorded failure.
+            while !body_release.is_done() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
             Exit::Failure(Cause::interrupt(None))
         }),
         Box::new(move |_ctx: &Ctx| {
@@ -3181,4 +3185,35 @@ fn acquire_use_release_still_releases_when_interrupted_inside_the_region() {
         "the deferred interrupt is delivered at the region's end: {exit:?}"
     );
     assert!(rt.shutdown().is_empty(), "a fiber outlived the test");
+}
+
+/// Effect 4 skips a recovery handler for an outside interrupt only while the
+/// fiber is interruptible. Inside an uninterruptible region the interrupt
+/// that `Effect::interrupt` raises is still offered to `catch_cause`, even
+/// with the fan-out's stop already pending (found by the fan-out
+/// differential).
+#[test]
+fn catch_cause_still_runs_in_a_masked_region_with_an_interrupt_pending() {
+    type NeedsClock = elm_effect::Cons<ClockTag, ()>;
+    let caught = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let record = Arc::clone(&caught);
+    let stubborn = Effect::<(), String, NeedsClock>::sleep(EffectDuration::from_millis(80))
+        .provide::<ClockTag, ()>(Arc::new(SystemClock) as Arc<dyn ClockImpl>)
+        .flat_map(|()| Effect::<i64, String>::interrupt())
+        .catch_cause(move |cause| {
+            record.lock().unwrap().push(cause.reasons.len());
+            Effect::succeed(0)
+        })
+        .uninterruptible();
+    let failing = Effect::<(), String, NeedsClock>::sleep(EffectDuration::from_millis(20))
+        .provide::<ClockTag, ()>(Arc::new(SystemClock) as Arc<dyn ClockImpl>)
+        .flat_map(|()| Effect::<i64, String>::fail("boom".to_owned()));
+    let exit =
+        elm_effect::Runtime::run(Effect::all(vec![failing, stubborn], Concurrency::Unbounded));
+    assert_eq!(exit, Exit::Failure(Cause::fail("boom".to_owned())));
+    assert_eq!(
+        *caught.lock().unwrap(),
+        vec![1],
+        "the masked handler ran once"
+    );
 }

@@ -4,7 +4,8 @@
 //! "is suspended" test over effects would be vacuous. Every body runs as a
 //! fiber (supervisor, finalizers, interruption); the combinator only decides
 //! how many run at once. Fail-fast: the first failure interrupts the rest
-//! and wins; `validate` (.26) is the collecting twin.
+//! and wins, with the failures they still raise while stopping folded in;
+//! `validate` (.26) is the collecting twin.
 // A test reaches this module through a `#[path]` include, so one test target
 // does not exercise its whole surface. The dead-code allowance covers the
 // unexercised remainder, not a defect in the crate.
@@ -35,10 +36,12 @@ pub enum Concurrency {
 pub type Body<A, E> = Box<dyn FnOnce(&Ctx) -> Exit<A, E> + Send>;
 
 /// Run every body, collecting successes in order. The first failure
-/// interrupts every other body (released before this returns) and wins.
+/// interrupts every other body (released before this returns) and wins;
+/// queued bodies never start. A sibling that still fails while it stops joins
+/// that cause, as in Effect 4 ([`Cause::absorb_sibling`]).
 pub fn all<A, E>(rt: &Runtime, bodies: Vec<Body<A, E>>, concurrency: Concurrency) -> Exit<Vec<A>, E>
 where
-    E: std::fmt::Debug,
+    E: std::fmt::Debug + PartialEq,
     A: Send + 'static,
     E: Send + 'static,
 {
@@ -56,7 +59,7 @@ pub fn all_with_deadline<A, E>(
     deadline: crate::Duration,
 ) -> Exit<Vec<A>, E>
 where
-    E: std::fmt::Debug,
+    E: std::fmt::Debug + PartialEq,
     A: Send + 'static,
     E: Send + 'static,
 {
@@ -90,7 +93,7 @@ fn all_bounded<A, E>(
     deadline: std::time::Duration,
 ) -> Exit<Vec<A>, E>
 where
-    E: std::fmt::Debug,
+    E: std::fmt::Debug + PartialEq,
     A: Send + 'static,
     E: Send + 'static,
 {
@@ -151,13 +154,9 @@ where
                     }
                     _ => Vec::new(),
                 };
-                if !spilled.is_empty() && failure.is_none() {
-                    failure = Some(Cause::from_defects(spilled));
-                    for handle in live.values() {
-                        handle.interrupt_unsafe();
-                    }
-                }
-                if failure.is_none() {
+                if !spilled.is_empty() {
+                    settle(&mut failure, Cause::from_defects(spilled), &live);
+                } else if failure.is_none() {
                     results[index] = Some(a);
                     spawn_one(&mut pending, &mut live);
                 }
@@ -166,22 +165,7 @@ where
                 // Same join, same reason: the failing body's own cleanup runs
                 // after it reported, and the batch must not return before it.
                 let tail = live.remove(&index).map(|handle| handle.join());
-                let mut cause = cause;
-                if let Some(Exit::Failure(tail)) = tail {
-                    cause.append_defects(tail.defects().into_iter().cloned().collect());
-                    // Effect 4 combines a later failure into the terminal
-                    // cause with `causeElectDefects`: a cleanup that died
-                    // turns the typed failure into a defect.
-                    cause = cause.elect_defects();
-                }
-                if failure.is_none() {
-                    failure = Some(cause);
-                    // Fail fast: interrupt every live sibling. Their exits
-                    // still arrive below and are drained, not recorded.
-                    for handle in live.values() {
-                        handle.interrupt_unsafe();
-                    }
-                }
+                settle(&mut failure, with_cleanup(cause, tail), &live);
             }
             Err(_) => {
                 // Stalled wait: name the missing bodies, interrupt the live,
@@ -207,6 +191,48 @@ where
     }
 }
 
+/// Record a body's failure. The first one stops the batch: every live sibling
+/// is interrupted, and queued bodies never start. A sibling that fails after
+/// that joins the cause as Effect 4 folds it in ([`Cause::absorb_sibling`]):
+/// its typed failures and defects stay, the interrupt the stop sent does not.
+fn settle<E>(
+    failure: &mut Option<Cause<E>>,
+    cause: Cause<E>,
+    live: &std::collections::HashMap<usize, FiberHandle<(), std::convert::Infallible>>,
+) where
+    E: std::fmt::Debug + PartialEq,
+{
+    *failure = Some(match failure.take() {
+        None => {
+            for handle in live.values() {
+                handle.interrupt_unsafe();
+            }
+            cause
+        }
+        Some(terminal) => terminal.absorb_sibling(cause),
+    });
+}
+
+/// A body's failure with its worker's cleanup defects added. The body
+/// reports before its scope closes, so a cleanup that died shows only on the
+/// worker's exit; once both are there, defects are elected, as Effect 4 does
+/// when it merges a finalizer's cause.
+fn with_cleanup<E>(
+    mut cause: Cause<E>,
+    worker: Option<Exit<(), std::convert::Infallible>>,
+) -> Cause<E>
+where
+    E: std::fmt::Debug,
+{
+    match worker {
+        Some(Exit::Failure(tail)) => {
+            cause.append_defects(tail.defects().into_iter().cloned().collect());
+            cause.elect_defects()
+        }
+        _ => cause,
+    }
+}
+
 /// `Effect.all(..., { discard: true })`: the same fan-out with its results
 /// dropped. A failure is still the run's failure.
 pub fn all_discard<A, E>(
@@ -215,7 +241,7 @@ pub fn all_discard<A, E>(
     concurrency: Concurrency,
 ) -> Exit<(), E>
 where
-    E: std::fmt::Debug,
+    E: std::fmt::Debug + PartialEq,
     A: Send + 'static,
     E: Send + 'static,
 {
@@ -339,7 +365,7 @@ pub fn for_each<T, A, E>(
     f: impl Fn(T, &Ctx) -> Exit<A, E> + Send + Sync + 'static,
 ) -> Exit<Vec<A>, E>
 where
-    E: std::fmt::Debug,
+    E: std::fmt::Debug + PartialEq,
     T: Send + 'static,
     A: Send + 'static,
     E: Send + 'static,
@@ -370,7 +396,7 @@ where
 pub fn all_in<A, E>(ctx: &Ctx, bodies: Vec<Body<A, E>>, concurrency: Concurrency) -> Exit<Vec<A>, E>
 where
     A: Send + 'static,
-    E: Send + 'static,
+    E: std::fmt::Debug + PartialEq + Send + 'static,
 {
     match concurrency {
         Concurrency::Sequential | Concurrency::Bounded(0) => all_sequential_in(ctx, bodies),
@@ -400,7 +426,7 @@ where
 fn all_bounded_in<A, E>(ctx: &Ctx, bodies: Vec<Body<A, E>>, bound: usize) -> Exit<Vec<A>, E>
 where
     A: Send + 'static,
-    E: Send + 'static,
+    E: std::fmt::Debug + PartialEq + Send + 'static,
 {
     let total = bodies.len();
     if total == 0 {
@@ -421,19 +447,19 @@ where
     // reports: the supervisor turns the panic into a Die on the handle, so the
     // scan below is what notices it instead of waiting forever.
     let mut delivered: std::collections::HashSet<usize> = std::collections::HashSet::new();
-    let mut finished = 0usize;
-    // How many bodies were actually started. The loop below ends on this, not
-    // on `total`: after a failure the queued bodies are dropped, so waiting
-    // for `total` answers would wait forever for workers that never existed.
-    let mut launched = 0usize;
     let mut failure: Option<Cause<E>> = None;
+    // Set once the caller's own fiber is interrupted: the batch then ends
+    // `interrupted`, after its workers have stopped and run their cleanups.
+    let mut parent_interrupted = false;
 
-    let launch_one =
-        |queue: &mut std::collections::VecDeque<(usize, Body<A, E>)>,
-         live: &mut std::collections::HashMap<usize, FiberHandle<(), std::convert::Infallible>>|
-         -> bool {
+    let launch = |queue: &mut std::collections::VecDeque<(usize, Body<A, E>)>,
+                  live: &mut std::collections::HashMap<
+        usize,
+        FiberHandle<(), std::convert::Infallible>,
+    >| {
+        while live.len() < bound {
             let Some((index, body)) = queue.pop_front() else {
-                return false;
+                return;
             };
             let tx = tx.clone();
             let handle = ctx.fork_child(
@@ -448,153 +474,92 @@ where
                 ForkOpts::immediate(),
             );
             live.insert(index, handle);
-            true
-        };
-
-    // Stop the batch on `cause`: interrupt the workers still running, join
-    // them so their cleanups finish, and fold both the cleanup defects and any
-    // interrupt that landed meanwhile into the same cause.
-    let stop_batch =
-        |live: &mut std::collections::HashMap<usize, FiberHandle<(), std::convert::Infallible>>,
-         cause: &mut Cause<E>,
-         finished: &mut usize,
-         launched: usize| {
-            for handle in live.values() {
-                handle.interrupt_unsafe();
-            }
-            let mut defects = Vec::new();
-            for (_, handle) in live.drain() {
-                if let Exit::Failure(sibling) = handle.join() {
-                    defects.extend(sibling.defects().into_iter().cloned());
-                }
-            }
-            cause.append_defects(defects);
-            if ctx.is_interrupted() && !cause.is_interrupted() {
-                cause.reasons.push(Reason::Interrupt { fiber_id: None });
-            }
-            *finished = launched;
-        };
-
-    while live.len() < bound && launch_one(&mut queue, &mut live) {
-        launched += 1;
-    }
-
-    while finished < launched {
-        if ctx.is_interrupted() {
-            // An interrupt from outside does not erase what the batch already
-            // knows: a failure recorded before it keeps its reasons, and the
-            // cleanup defects of the workers it stops are appended too (an
-            // interrupt and a defect can share one cause).
-            let mut cause = Cause::interrupt(None);
-            for pending in rx.try_iter() {
-                if let Done::Failed(_, sibling) = pending {
-                    cause.reasons.extend(sibling.reasons);
-                }
-            }
-            for handle in live.values() {
-                handle.interrupt_unsafe();
-            }
-            let mut defects = Vec::new();
-            for (_, handle) in live.drain() {
-                if let Exit::Failure(sibling) = handle.join() {
-                    defects.extend(sibling.defects().into_iter().cloned());
-                }
-            }
-            cause.append_defects(defects);
-            return Exit::Failure(cause);
         }
-        match rx.recv_timeout(std::time::Duration::from_millis(5)) {
-            Ok(Done::Ok(index, value)) => {
-                delivered.insert(index);
-                // Join rather than drop: the body reports over the channel
-                // before its supervisor closes the worker's scope, so a
-                // cleanup that dies is only visible on this exit. Dropping the
-                // handle loses the defect and lets the batch claim a success
-                // whose release died.
-                let spilled = match live.remove(&index).map(|handle| handle.join()) {
-                    Some(Exit::Failure(cause)) => {
-                        cause.defects().into_iter().cloned().collect::<Vec<_>>()
-                    }
-                    _ => Vec::new(),
-                };
-                if !spilled.is_empty() && failure.is_none() {
-                    let mut cause = Cause::from_defects(spilled);
-                    stop_batch(&mut live, &mut cause, &mut finished, launched);
-                    failure = Some(cause);
-                    continue;
+    };
+
+    launch(&mut queue, &mut live);
+    // Runs until every started worker has answered and been joined, so the
+    // stopped siblings' cleanups finish before this returns and their
+    // failures still reach the cause. Queued bodies never start once the
+    // batch has stopped.
+    while !live.is_empty() {
+        if !parent_interrupted && ctx.is_interrupted() {
+            parent_interrupted = true;
+            // Effect 4 ends the batch here as if it had settled with nothing:
+            // the workers' later failures still join, their interrupts do not.
+            settle(&mut failure, Cause::interrupt(None), &live);
+        }
+        // Wait one slice for an answer, so the interrupt check above runs
+        // while the batch is quiet. On a quiet slice, note the workers that
+        // ended without answering before draining the channel: a worker sends
+        // before it ends, so one still unanswered after the drain never sent
+        // anything (its body panicked or was killed).
+        let (answers, silent): (Vec<Done<A, E>>, Vec<usize>) =
+            match rx.recv_timeout(std::time::Duration::from_millis(5)) {
+                Ok(answer) => (vec![answer], Vec::new()),
+                Err(_) => {
+                    let silent = live
+                        .iter()
+                        .filter(|(index, handle)| !delivered.contains(*index) && handle.is_done())
+                        .map(|(index, _)| *index)
+                        .collect();
+                    (rx.try_iter().collect(), silent)
                 }
-                if failure.is_none() {
-                    results[index] = Some(value);
-                    if launch_one(&mut queue, &mut live) {
-                        launched += 1;
-                    }
-                }
-                finished += 1;
-            }
-            Ok(Done::Failed(index, cause)) => {
-                delivered.insert(index);
-                let mut cause = cause;
-                // The failing body's own cleanup runs after it reported, so its
-                // defects are read back off the exit here, not off the message.
-                if let Some(Exit::Failure(tail)) = live.remove(&index).map(|handle| handle.join()) {
-                    cause.append_defects(tail.defects().into_iter().cloned().collect());
-                }
-                if failure.is_none() {
-                    // The failure wins, but the siblings it stops still get to
-                    // run their cleanups, and a cleanup that dies rides along
-                    // in the same cause instead of vanishing.
-                    stop_batch(&mut live, &mut cause, &mut finished, launched);
-                    failure = Some(cause);
-                    continue;
-                }
-                finished += 1;
-            }
-            // Nothing delivered in this slice: loop so the interrupt check
-            // above can run while the batch is quiet, and so a queued body
-            // starts as soon as a slot frees.
-            Err(_) => {
-                // A finished handle that never reported is a body that
-                // panicked (or was killed): its exit is the cause.
-                let silent: Vec<usize> = live
-                    .iter()
-                    .filter(|(index, handle)| !delivered.contains(*index) && handle.is_done())
-                    .map(|(index, _)| *index)
-                    .collect();
-                for index in silent {
-                    let Some(handle) = live.remove(&index) else {
-                        continue;
-                    };
-                    // The wrapper's own exit carries no typed failure (it
-                    // always succeeds after sending), so only its defects can
-                    // describe what went wrong.
-                    let defects = match handle.join() {
-                        Exit::Failure(cause) => {
+            };
+        for answer in answers {
+            match answer {
+                Done::Ok(index, value) => {
+                    delivered.insert(index);
+                    // Join rather than drop: the body reports over the channel
+                    // before its supervisor closes the worker's scope, so a
+                    // cleanup that dies is only visible on this exit.
+                    let spilled = match live.remove(&index).map(|handle| handle.join()) {
+                        Some(Exit::Failure(cause)) => {
                             cause.defects().into_iter().cloned().collect::<Vec<_>>()
                         }
-                        // It did report after all; the channel will deliver it.
-                        Exit::Success(_) => continue,
+                        _ => Vec::new(),
                     };
-                    let mut cause: Cause<E> = Cause::from_defects(defects);
-                    if cause.reasons.is_empty() && !ctx.is_interrupted() {
-                        continue;
-                    }
-                    if failure.is_none() {
-                        stop_batch(&mut live, &mut cause, &mut finished, launched);
-                        failure = Some(cause);
+                    if !spilled.is_empty() {
+                        settle(&mut failure, Cause::from_defects(spilled), &live);
+                    } else if failure.is_none() {
+                        results[index] = Some(value);
                     }
                 }
-                if failure.is_some() {
-                    continue;
-                }
-                while live.len() < bound && launch_one(&mut queue, &mut live) {
-                    launched += 1;
+                Done::Failed(index, cause) => {
+                    delivered.insert(index);
+                    let worker = live.remove(&index).map(|handle| handle.join());
+                    settle(&mut failure, with_cleanup(cause, worker), &live);
                 }
             }
+        }
+        for index in silent {
+            if delivered.contains(&index) {
+                continue;
+            }
+            let Some(handle) = live.remove(&index) else {
+                continue;
+            };
+            // The wrapper's own exit carries no typed failure (it always
+            // succeeds after sending), so its defects and interrupts are all
+            // there is to say what went wrong.
+            if let Exit::Failure(cause) = handle.join()
+                && !cause.reasons.is_empty()
+            {
+                settle(&mut failure, cause.map(|never| match never {}), &live);
+            }
+        }
+        if failure.is_none() {
+            launch(&mut queue, &mut live);
         }
     }
 
     match failure {
-        Some(cause) => Exit::Failure(cause),
+        Some(mut cause) => {
+            if ctx.is_interrupted() && !cause.is_interrupted() {
+                cause.reasons.push(Reason::Interrupt { fiber_id: None });
+            }
+            Exit::Failure(cause)
+        }
         None => Exit::Success(
             results
                 .into_iter()
@@ -625,7 +590,7 @@ pub fn for_each_in<T, A, E>(
 where
     T: Send + 'static,
     A: Send + 'static,
-    E: Send + 'static,
+    E: std::fmt::Debug + PartialEq + Send + 'static,
 {
     let bound = match concurrency {
         Concurrency::Sequential | Concurrency::Bounded(0) => 1,
@@ -662,9 +627,17 @@ where
         match handle.join() {
             Exit::Success(a) => out.push(a),
             Exit::Failure(cause) => {
+                // The workers still running are stopped and joined, so their
+                // cleanups finish first; what they still fail with joins.
                 for handle in &launched {
                     handle.interrupt_unsafe();
                 }
+                let cause = launched
+                    .into_iter()
+                    .fold(cause, |cause, handle| match handle.join() {
+                        Exit::Failure(sibling) => cause.absorb_sibling(sibling),
+                        Exit::Success(_) => cause,
+                    });
                 return Exit::Failure(cause);
             }
         }
